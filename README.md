@@ -44,8 +44,9 @@ Każda inna wartość niż `1` to błąd startu, tak samo oba ustawienia naraz.
 - `GET /healthz` daje `ok`.
 
 Błędy to krótki tekst: 400 i 413 dla żądania, 503, gdy nie ma raportu (szczegół idzie tylko do
-dziennika), 404 i 405. HTTP/1.1, TLS 1.2 i 1.3 przez rustls z aws-lc-rs; uzgodnienie TLS
-i nagłówki mają 10 s, połączeń naraz jest najwyżej 64.
+dziennika), 404 i 405. HTTP/1.1, TLS 1.2 i 1.3 przez rustls z aws-lc-rs; ALPN ogłasza tylko
+`http/1.1`, więc klient, który prosi wyłącznie o h2, dostaje błąd uzgodnienia, a nie ciche
+zejście protokołu. Uzgodnienie TLS i nagłówki mają 10 s, połączeń naraz jest najwyżej 64.
 
 ## Klucz TLS i zaufanie
 

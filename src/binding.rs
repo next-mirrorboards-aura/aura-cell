@@ -86,16 +86,19 @@ impl Binding {
         bound(&self.spki, nonce)
     }
 
-    /// Konfiguracja serwera TLS z tym kluczem: dostawca aws-lc-rs, TLS 1.2 i 1.3.
+    /// Konfiguracja serwera TLS z tym kluczem: dostawca aws-lc-rs, TLS 1.2 i 1.3, ALPN tylko
+    /// `http/1.1`. Klient, który prosi wyłącznie o inny protokół (np. h2), dostaje błąd
+    /// uzgodnienia, a nie ciche zejście do HTTP/1.1.
     pub fn server_config(&self) -> Result<ServerConfig, BindingError> {
         let provider = rustls::crypto::aws_lc_rs::default_provider();
-        let config = ServerConfig::builder_with_provider(provider.into())
+        let mut config = ServerConfig::builder_with_provider(provider.into())
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(
                 vec![self.certificate.clone()],
                 PrivateKeyDer::Pkcs8(self.key.clone_key()),
             )?;
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
         Ok(config)
     }

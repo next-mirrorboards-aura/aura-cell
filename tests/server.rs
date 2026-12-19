@@ -136,19 +136,26 @@ impl Answer {
     }
 }
 
-async fn call(address: SocketAddr, method: &str, path: &str, body: &[u8]) -> Answer {
+/// Klient TLS z przypinaniem i protokołami ALPN `alpn`.
+fn client(alpn: &[&[u8]]) -> (ClientConfig, Arc<Pin>) {
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let pin = Arc::new(Pin {
         seen: Mutex::new(None),
         algorithms: provider.signature_verification_algorithms,
     });
-    let config = ClientConfig::builder_with_provider(provider.into())
+    let mut config = ClientConfig::builder_with_provider(provider.into())
         .with_safe_default_protocol_versions()
         .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::clone(&pin) as Arc<dyn ServerCertVerifier>)
         .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
 
+    (config, pin)
+}
+
+async fn call(address: SocketAddr, method: &str, path: &str, body: &[u8]) -> Answer {
+    let (config, pin) = client(&[b"http/1.1"]);
     let stream = TcpStream::connect(address).await.unwrap();
     let tls = TlsConnector::from(Arc::new(config))
         .connect(ServerName::try_from("aura-cell").unwrap(), stream)
@@ -464,4 +471,35 @@ async fn silent_connections(address: SocketAddr, count: usize) -> Vec<TcpStream>
     }
 
     streams
+}
+
+#[tokio::test]
+async fn the_cell_speaks_only_http_1_1() {
+    let cell = Running::start(Reporter::Dev).await;
+
+    let (config, _) = client(&[b"h2"]);
+    let stream = TcpStream::connect(cell.address).await.unwrap();
+    let refused = TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("aura-cell").unwrap(), stream)
+        .await;
+    assert!(refused.is_err(), "a client of h2 alone got a session");
+
+    // Bez ALPN klient dostaje zwykłe HTTP/1.1.
+    let (config, _) = client(&[]);
+    let stream = TcpStream::connect(cell.address).await.unwrap();
+    let tls = TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("aura-cell").unwrap(), stream)
+        .await
+        .unwrap();
+    assert_eq!(tls.get_ref().1.alpn_protocol(), None);
+
+    let (config, _) = client(&[b"h2", b"http/1.1"]);
+    let stream = TcpStream::connect(cell.address).await.unwrap();
+    let tls = TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("aura-cell").unwrap(), stream)
+        .await
+        .unwrap();
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+
+    cell.stop().await;
 }
