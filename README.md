@@ -66,8 +66,43 @@ nazwy certyfikatu nie sprawdza. Dlatego certyfikat nie kończy się nigdy (`notA
 z `/proc/net/tcp*` wśród deskryptorów procesów z `/proc`), a nie tylko, czy ktoś na nim odpowiada:
 kontener najemcy dzieli sieć poda (AF-Q218 P5). Operator używa jej jako sondy startu i gotowości.
 
+## Obraz
+
+Obraz aura-cell każdy buduje sam z tego repozytorium do tego samego skrótu (FW-278). Repozytorium
+ma więc własny korzeń Cargo i własny `Cargo.lock`, poza workspace'em, w którym powstaje. Wersje
+zależności wspólnych z tamtym workspace'em są te same, a pilnuje tego krok `cargo-locks` heavy.
+Na tym komputerze potrzeba tylko `docker`, `sh` i `tar`:
+
+```sh
+image/fetch.sh vendor                  # źródła zależności z Cargo.lock (z siecią)
+image/build.sh vendor out              # obraz linux/amd64 w układzie OCI out/, wypisuje digest
+```
+
+`fetch.sh` z ustawionym `CARGO_HOME` bierze crate'y z jego rejestru bez sieci. `build.sh` buduje
+`linux/amd64` (maszyny TEE) albo, z trzecim argumentem `arm64`, `linux/arm64` (localnet na Macu).
+Całość idzie w obrazie budowania przypiętym digestem w `image/builder`. Budowa ma `--network
+none`, a repozytorium i `vendor/` są w kontenerze tylko do odczytu. Wynik wraca jako tar na
+standardowe wyjście, więc wszystko poza `docker` dzieje się w przypiętym obrazie
+(`image/inside.sh`). Binarka jest statyczna (static-pie, glibc), więc obraz to jedna warstwa
+`usr/local/bin/aura-cell` bez bazy i bez kompresji, z `ENTRYPOINT` na binarkę. Od bajtów obrazu
+nie zależy nic poza commitem i architekturą: ścieżki (`/src`, `/vendor`, `/tmp`), czasy (0),
+właściciel (0:0), prawa, kolejność wpisów i JSON są stałe. Nie zależy od nich też użytkownik
+kontenera (`AURA_CELL_BUILD_USER`), ścieżka repozytorium ani to, czy `vendor/` przyszedł z sieci,
+czy z rejestru. Heavy sprawdza to w każdym przebiegu z e2e (`e2e-cell-image`). axmx buduje obraz
+localnetu tym samym przepisem.
+
+Digest wypisany przez `build.sh` porównuje się z digestem, który przypina polityka komórki.
+Raport SEV-SNP albo TDX nie niesie jednak skrótu obrazu kontenera: mierzy start maszyny (firmware,
+jądro, initrd, linia poleceń). Obraz wiąże z raportem dopiero polityka agenta Kata (lista
+obrazów i warstw), której skrót trafia do HOST_DATA (SNP) albo MRCONFIGID (TDX). Tego łańcucha,
+raport → polityka → digest, jeszcze nie ma: dziś digest z `build.sh` dowodzi tylko, z czego
+powstał obraz, który ktoś przypiął.
+
+Wyłączony workflow `.github/workflows/image.yml` buduje tym samym przepisem obraz do GHCR.
+Włączy go decyzja o publikacji.
+
 ## Testy
 
-`cargo test -p aura-cell`: configfs-tsm na atrapie jądra, sonda na atrapie `/proc`, serwer przez
+`cargo test`: configfs-tsm na atrapie jądra, sonda na atrapie `/proc`, serwer przez
 prawdziwy TLS z klientem, który przypina klucz jak weryfikator, oraz zgodność raportów dev
 z nagraniami sidecara Go (`tests/go-sidecar/`).

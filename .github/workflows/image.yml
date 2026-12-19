@@ -1,0 +1,35 @@
+# Obraz aura-cell w GHCR, zbudowany przepisem z image/ (FW-278): ten sam digest, który każdy
+# dostaje z image/fetch.sh i image/build.sh na tym commicie. Wyłączony, dopóki nie ma decyzji
+# o publikacji (AF-Q226).
+name: image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    if: false
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Clone the commit
+        run: |
+          git init -q aura-cell
+          git -C aura-cell fetch -q --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" "${GITHUB_SHA}"
+          git -C aura-cell checkout -q FETCH_HEAD
+      - name: Build the image
+        working-directory: aura-cell
+        run: |
+          image/fetch.sh vendor
+          image/build.sh vendor out amd64 | tee digest
+      - name: Push the layout as it is
+        working-directory: aura-cell
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$TOKEN" | skopeo login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          skopeo copy --preserve-digests oci:out:aura-cell "docker://ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_SHA}"
+          echo "ghcr.io/${GITHUB_REPOSITORY}@$(cat digest)" >> "$GITHUB_STEP_SUMMARY"

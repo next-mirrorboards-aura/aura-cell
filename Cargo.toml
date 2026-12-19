@@ -1,42 +1,60 @@
+# aura-cell ma własny korzeń Cargo i własny Cargo.lock, poza workspace'em korzenia (AF-Q226,
+# FW-278): obraz mierzony w atestacji każdy buduje sam z tego publicznego repo do tego samego
+# skrótu, więc repo musi się budować bez reszty workspace'u. Wersje wspólnych zależności są te
+# same co w Cargo.lock korzenia; pilnuje tego krok cell-locks heavy.
+[workspace]
+resolver = "3"
+
 [package]
 name = "aura-cell"
 description = "Komórka TEE Aury: podaje raport atestacji maszyny poufnej (configfs-tsm, SEV-SNP i TDX) przez HTTPS z kluczem efemerycznym, który raport wiąże (AF-Q225)."
 version = "0.1.0"
-edition.workspace = true
-rust-version.workspace = true
-publish.workspace = true
+edition = "2024"
+rust-version = "1.99.1"
+publish = false
 
 [[bin]]
 name = "aura-cell"
 path = "src/main.rs"
 
+# HTTP/1.1 na hyper, TLS przez tokio-rustls i certyfikat klucza efemerycznego z rcgen, wszystko
+# na jednym dostawcy kryptografii rustls (aws-lc-rs), bez ring.
 [dependencies]
-base64 = { workspace = true }
-bytes = { workspace = true }
-http = { workspace = true }
-http-body-util = { workspace = true }
-hyper = { workspace = true, features = ["http1", "server"] }
-hyper-util = { workspace = true, features = ["tokio"] }
-rcgen = { workspace = true }
-rustls = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-sha2 = { workspace = true }
-thiserror = { workspace = true }
-time = { workspace = true }
-tokio = { workspace = true, features = ["macros", "net", "rt", "signal", "sync", "time"] }
-tokio-rustls = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rustls = "0.23"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.10", default-features = false }
+thiserror = "2"
+time = "0.3"
+tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["mount"] }
+rustix = { version = "1.1", features = ["mount"] }
 
+# Klient testów czyta SPKI certyfikatu serwera (rustls-webpki), żeby przypiąć klucz związany raportem.
 [dev-dependencies]
-hyper = { workspace = true, features = ["client", "http1"] }
-rustls-webpki = { workspace = true }
-tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time", "io-util"] }
+hyper = { version = "1", features = ["client", "http1"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["alloc"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time", "io-util"] }
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Obraz bierze binarkę release: bez symboli i ścieżek budującego.
+[profile.release]
+strip = true
