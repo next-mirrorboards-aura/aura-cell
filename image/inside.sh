@@ -14,6 +14,10 @@ export RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=/src=/aura-c
 case $AURA_CELL_ARCH in
 amd64) target=x86_64-unknown-linux-gnu ;;
 arm64) target=aarch64-unknown-linux-gnu ;;
+*)
+	echo "architecture $AURA_CELL_ARCH: amd64 or arm64" >&2
+	exit 2
+	;;
 esac
 
 cargo build --release --locked --offline --target "$target" \
@@ -31,9 +35,17 @@ blobs=$oci/blobs/sha256
 mkdir -p "$blobs"
 tar -C "$rootfs" --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf /tmp/layer.tar usr
 
-# blob zapisuje plik jako blob układu i ustawia digest i size.
+# blob zapisuje plik jako blob układu i ustawia digest i size. Skrót idzie przez plik, nie przez
+# potok, żeby błąd sha256sum zatrzymał budowę, a nie dał pusty digest.
 blob() {
-	digest=$(sha256sum "$1" | cut -d' ' -f1)
+	sha256sum "$1" > /tmp/blob.sha256
+	digest=$(cut -d' ' -f1 /tmp/blob.sha256)
+	case $digest in
+	*[!0-9a-f]* | '')
+		echo "no digest of $1" >&2
+		exit 1
+		;;
+	esac
 	size=$(stat -c %s "$1")
 	mv "$1" "$blobs/$digest"
 }

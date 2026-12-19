@@ -6,14 +6,19 @@ name: image
 on:
   workflow_dispatch:
 
-permissions:
-  contents: read
-  packages: write
+permissions: {}
 
 jobs:
   image:
     if: false
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    # shell: bash to bash z -eo pipefail: błąd budowy przed tee zatrzymuje krok.
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Clone the commit
         run: |

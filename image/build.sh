@@ -41,4 +41,9 @@ docker run --rm --platform "linux/$arch" --network none --user "${AURA_CELL_BUIL
 mkdir -p "$out"
 tar -C "$out" -xf "$archive"
 
-sed -n 's/.*"digest":"\(sha256:[0-9a-f]*\)".*/\1/p' "$out/index.json"
+digest=$(sed -n 's/.*"digest":"\(sha256:[0-9a-f]\{64\}\)".*/\1/p' "$out/index.json")
+if [ -z "$digest" ]; then
+	echo "$out/index.json names no manifest" >&2
+	exit 1
+fi
+echo "$digest"

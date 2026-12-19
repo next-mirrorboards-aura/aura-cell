@@ -1,7 +1,8 @@
 #!/bin/sh
 # Pobiera do katalogu vendor (musi nie istnieć) źródła wszystkich zależności z Cargo.lock, dla
-# wszystkich platform. Robi to cargo w przypiętym obrazie budowania (image/builder), więc na tym
-# komputerze potrzeba tylko docker, sh i tar. Z CARGO_HOME pobiera bez sieci, z jego rejestru
+# wszystkich platform. Robi to cargo w przypiętym obrazie budowania (image/builder), w wariancie
+# platformy tego komputera: źródła od niej nie zależą, a localnet na Macu ma już ten wariant
+# i nie pobiera innego. Na tym komputerze potrzeba więc tylko docker, sh i tar. Z CARGO_HOME pobiera bez sieci, z jego rejestru
 # (registry/index i registry/cache tylko do odczytu); bez niego z crates.io. Repozytorium jest
 # w kontenerze tylko do odczytu, a źródła wracają na standardowe wyjście jako tar, więc pliki na
 # tym komputerze należą do tego, kto woła.
@@ -21,7 +22,7 @@ if [ -e "$vendor" ]; then
 	exit 1
 fi
 
-set -- --rm --platform linux/amd64 --volume "$repo:/src:ro" --workdir /src --env HOME=/tmp --env CARGO_HOME=/tmp/cargo-home
+set -- --rm --volume "$repo:/src:ro" --workdir /src --env HOME=/tmp --env CARGO_HOME=/tmp/cargo-home
 offline=
 if [ -n "${CARGO_HOME:-}" ]; then
 	set -- "$@" --network none \
