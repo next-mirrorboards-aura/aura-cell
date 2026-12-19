@@ -2,8 +2,8 @@
 
 Komórka TEE Aury: kontener, który operator stawia obok kontenera najemcy w podzie maszyny poufnej
 (natywny sidecar). Podaje raport atestacji tej maszyny przez HTTPS na porcie 8790, z kluczem TLS,
-który raport może wiązać (AF-Q225). Zastępuje sidecar atestacji Go z forka `aura-provider`, z tym
-samym formatem odpowiedzi.
+który raport może wiązać (AF-Q225). Zastępuje sidecar atestacji Go z forka `aura-provider`, z tymi
+samymi polami odpowiedzi, ale z `report_data` ze znacznikiem rodzaju (FW-279, protokół 5).
 
 ## Raport
 
@@ -40,7 +40,7 @@ Każda inna wartość niż `1` to błąd startu, tak samo oba ustawienia naraz.
 - `POST /quote` z `{"nonce": <base64 dokładnie 64 bajtów>, "bind_tls": <bool, domyślnie false>}`
   daje `{"report", "cert_chain", "tee_platform", "auxblob", "tls_bound"}` (`cert_chain` zawsze
   pusty: łańcuch platformy pobiera weryfikujący). Nieznane pola to 400.
-- `GET /info` daje `{"tee_platform", "protocol_version": "4", "tls_public_key"}`.
+- `GET /info` daje `{"tee_platform", "protocol_version": "5", "tls_public_key"}`.
 - `GET /healthz` daje `ok`.
 
 Błędy to krótki tekst: 400 i 413 dla żądania, 429 ponad limit tempa raportów (z `Retry-After:
@@ -62,11 +62,22 @@ Limity:
 ## Klucz TLS i zaufanie
 
 Przy starcie komórka tworzy klucz ECDSA P-384, którego nigdy nie zapisuje, i certyfikat podpisany
-nim samym. Z `bind_tls` raport niesie `report_data` = SHA-512(SubjectPublicKeyInfo klucza
-w DER ‖ nonce).
+nim samym.
+
+`report_data` raportu zawsze ma znacznik rodzaju (FW-279):
+- bez `bind_tls`: SHA-512(`aura-cell/v1/nonce` ‖ nonce);
+- z `bind_tls`: SHA-512(`aura-cell/v1/tls` ‖ SubjectPublicKeyInfo klucza w DER ‖ nonce).
+
+Nonce, który wybrał dzwoniący, trafia do raportu tylko pod znacznikiem `nonce`. Raport bez
+wiązania nie przejdzie więc za wiązanie klucza, którego komórka nie ma, nawet gdy dzwoniący poda
+jako nonce wiązanie swojego klucza z cudzym nonce. Weryfikator liczy `report_data` sam z tego, co
+sprawdza, a pole `tls_bound` odpowiedzi nic nie dowodzi. Wektory znane (wejście → `report_data`)
+są w `tests/report-data.json`. Weryfikator SDK Go ma ich kopię i sprawdza, że jest taka sama.
+Brama providera nie przyjmuje `bind_tls` od klienta z zewnątrz: przez proxy API servera klient
+nie widzi uzgodnienia TLS komórki, więc wiązania nie sprawdzi.
 
 Zaufanie niesie wyłącznie raport. Klient (weryfikator dzwoniącego) sprawdza tylko klucz związany
-raportem i nonce: że `report_data` raportu to SHA-512 klucza i jego własnego nonce, i że serwer
+raportem i nonce: że `report_data` raportu to wiązanie tego klucza z jego własnym nonce, i że serwer
 w uzgodnieniu TLS ma ten klucz (SPKI certyfikatu i podpis uzgodnienia). Ważności, wystawcy ani
 nazwy certyfikatu nie sprawdza. Dlatego certyfikat nie kończy się nigdy (`notAfter`
 99991231235959Z, brak daty końca według RFC 5280) i nie jest odnawiany: klucz żyje tyle co proces.
@@ -122,5 +133,5 @@ Włączy go decyzja o publikacji.
 ## Testy
 
 `cargo test`: configfs-tsm na atrapie jądra, sonda na atrapie `/proc`, serwer przez
-prawdziwy TLS z klientem, który przypina klucz jak weryfikator, oraz zgodność raportów dev
-z nagraniami sidecara Go (`tests/go-sidecar/`).
+prawdziwy TLS z klientem, który przypina klucz jak weryfikator, oraz `report_data` z wektorami
+znanymi FW-279 (`tests/report-data.json`).

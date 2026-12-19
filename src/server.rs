@@ -2,8 +2,8 @@
 //!
 //! - `POST /quote` z `{"nonce": <base64 dokładnie 64 bajtów>, "bind_tls": <bool, domyślnie false>}`
 //!   daje `{"report", "cert_chain", "tee_platform", "auxblob", "tls_bound"}`; `report_data`
-//!   raportu to nonce albo, z `bind_tls`, [`crate::binding::bound`] klucza i nonce. Nieznane pola
-//!   to 400.
+//!   raportu to [`crate::binding::nonce_data`] nonce albo, z `bind_tls`,
+//!   [`crate::binding::tls_data`] klucza i nonce (FW-279). Nieznane pola to 400.
 //! - `GET /info` daje `{"tee_platform", "protocol_version", "tls_public_key"}`.
 //! - `GET /healthz` daje `ok`.
 //!
@@ -34,12 +34,13 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
-use crate::binding::{Binding, BindingError};
+use crate::binding::{Binding, BindingError, nonce_data};
 use crate::rate::{Bucket, REPORT_BURST, REPORTS_PER_SECOND};
 use crate::report::Reporter;
 
-/// Wersja protokołu w `/info`.
-pub const PROTOCOL_VERSION: &str = "4";
+/// Wersja protokołu w `/info`: 5 od `report_data` ze znacznikiem rodzaju (FW-279); 4 to sidecar
+/// Go, który niósł nonce bez zmian.
+pub const PROTOCOL_VERSION: &str = "5";
 
 /// Najdłuższe uzgadnianie TLS i najdłuższe czekanie na nagłówki żądania.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -261,7 +262,7 @@ async fn quote(
     let report_data = if request.bind_tls {
         cell.binding.bound(&nonce)
     } else {
-        nonce
+        nonce_data(&nonce)
     };
 
     if !reports.take(Instant::now()) {

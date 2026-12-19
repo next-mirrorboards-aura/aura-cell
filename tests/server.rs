@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aura_cell::binding::{Binding, bound};
+use aura_cell::binding::{Binding, nonce_data, tls_data};
 use aura_cell::report::{Configfs, Reporter, Tsm};
 use aura_cell::server::{Cell, Limits, listen, serve};
 use base64::Engine;
@@ -223,13 +223,6 @@ fn decode(value: &Value) -> Vec<u8> {
     STANDARD.decode(value.as_str().unwrap()).unwrap()
 }
 
-fn go(name: &str) -> Value {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/go-sidecar")
-        .join(name);
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
-}
-
 fn keys(value: &Value) -> Vec<&str> {
     let mut keys: Vec<&str> = value
         .as_object()
@@ -253,7 +246,7 @@ async fn the_report_binds_the_key_of_the_tls_session_to_the_nonce() {
         ["protocol_version", "tee_platform", "tls_public_key"]
     );
     assert_eq!(info_json["tee_platform"], "dev");
-    assert_eq!(info_json["protocol_version"], "4");
+    assert_eq!(info_json["protocol_version"], "5");
     assert_eq!(
         decode(&info_json["tls_public_key"]),
         info.spki,
@@ -267,42 +260,56 @@ async fn the_report_binds_the_key_of_the_tls_session_to_the_nonce() {
     assert_eq!(quote_json["tls_bound"], true);
     assert_eq!(
         decode(&quote_json["report"]),
-        [b"DEV\0".as_slice(), &bound(&quote.spki, &nonce())].concat()
+        [b"DEV\0".as_slice(), &tls_data(&quote.spki, &nonce())].concat()
     );
 
     cell.stop().await;
 }
 
 #[tokio::test]
-async fn the_dev_reports_are_those_of_the_go_sidecar() {
+async fn a_report_without_binding_carries_the_tagged_nonce() {
     let cell = Running::start(Reporter::Dev).await;
 
-    let quote = call(cell.address, "POST", "/quote", &quote_body(None)).await;
-    assert_eq!(
-        quote.json(),
-        go("quote.json"),
-        "the same JSON for the same nonce, field by field"
+    for body in [quote_body(None), quote_body(Some(false))] {
+        let quote = call(cell.address, "POST", "/quote", &body).await.json();
+        assert_eq!(
+            keys(&quote),
+            [
+                "auxblob",
+                "cert_chain",
+                "report",
+                "tee_platform",
+                "tls_bound"
+            ]
+        );
+        assert_eq!(quote["tls_bound"], false);
+        assert_eq!(
+            decode(&quote["report"]),
+            [b"DEV\0".as_slice(), &nonce_data(&nonce())].concat()
+        );
+    }
+
+    cell.stop().await;
+}
+
+/// H1 (AF-Q227, FW-279): dzwoniący, który zna nonce ofiary, podaje w trybie bez wiązania nonce
+/// równy wiązaniu swojego klucza. Raport niesie go pod znacznikiem `nonce`, więc nie przechodzi
+/// za wiązanie tego klucza z nonce ofiary.
+#[tokio::test]
+async fn a_report_without_binding_never_passes_for_a_binding() {
+    let cell = Running::start(Reporter::Dev).await;
+
+    let forged_key = Binding::generate().unwrap();
+    let wanted = tls_data(forged_key.spki(), &nonce());
+    let body = serde_json::to_vec(&json!({ "nonce": STANDARD.encode(wanted) })).unwrap();
+    let quote = call(cell.address, "POST", "/quote", &body).await.json();
+    let report = decode(&quote["report"]);
+    assert_eq!(report[4..], nonce_data(&wanted));
+    assert_ne!(
+        report[4..],
+        wanted,
+        "the report binds a key the cell does not hold"
     );
-
-    let unbound = call(cell.address, "POST", "/quote", &quote_body(Some(false))).await;
-    assert_eq!(unbound.json(), go("quote.json"));
-
-    // Klucz Go jest inny, ale wzór ten sam: raport Go to DEV\0 i SHA-512(klucz Go ‖ nonce).
-    let go_bound = go("quote-bind.json");
-    let go_key = decode(&go("info.json")["tls_public_key"]);
-    assert_eq!(
-        decode(&go_bound["report"]),
-        [b"DEV\0".as_slice(), &bound(&go_key, &nonce())].concat()
-    );
-
-    let bind = call(cell.address, "POST", "/quote", &quote_body(Some(true)))
-        .await
-        .json();
-    assert_eq!(keys(&bind), keys(&go_bound));
-    assert_eq!(bind["tls_bound"], go_bound["tls_bound"]);
-
-    let info = call(cell.address, "GET", "/info", b"").await.json();
-    assert_eq!(keys(&info), keys(&go("info.json")));
 
     cell.stop().await;
 }
