@@ -3,7 +3,8 @@
 Komórka TEE Aury: kontener, który operator stawia obok kontenera najemcy w podzie maszyny poufnej
 (natywny sidecar). Podaje raport atestacji tej maszyny przez HTTPS na porcie 8790, z kluczem TLS,
 który raport może wiązać (AF-Q225). Zastępuje sidecar atestacji Go z forka `aura-provider`, z tymi
-samymi polami odpowiedzi, ale z `report_data` ze znacznikiem rodzaju (FW-279, protokół 5).
+samymi polami odpowiedzi, ale z `report_data` ze znacznikiem rodzaju i najmem komórki (FW-279,
+protokół 6).
 
 ## Raport
 
@@ -30,17 +31,22 @@ na sprawdzenie na sprzęcie (open.typ w aura-spec).
 
 | zmienna | znaczenie |
 | --- | --- |
+| `AURA_CELL_LEASE` | najem komórki, `owner/dseq/gseq/oseq/provider` (wymagany, niżej) |
 | `AURA_CELL_DEV=1` | raport dev bez TEE: `DEV\0` i 64 bajty `report_data` (klasa `aura-dev-runc` localnetu) |
 | `AURA_CELL_MOUNT_CONFIGFS=1` | montaż configfs, gdy go nie ma (tylko z `CAP_SYS_ADMIN` od operatora) |
 
-Każda inna wartość niż `1` to błąd startu, tak samo oba ustawienia naraz.
+Każda inna wartość niż `1` to błąd startu, tak samo oba ustawienia naraz. Najem ma jedyną formę:
+pięć pól, adresy w kanonicznym bech32 łańcucha (`akash`, małe litery), liczby dziesiętne bez znaku
+i zer wiodących, `dseq`, `gseq`, `oseq` różne od zera, właściciel różny od providera. Komórka bez
+najmu albo z innym zapisem się nie uruchamia. Operator wystawia go z etykiet namespace'u najmu,
+którego nazwa jest skrótem tego najmu.
 
 ## HTTPS
 
 - `POST /quote` z `{"nonce": <base64 dokładnie 64 bajtów>, "bind_tls": <bool, domyślnie false>}`
   daje `{"report", "cert_chain", "tee_platform", "auxblob", "tls_bound"}` (`cert_chain` zawsze
   pusty: łańcuch platformy pobiera weryfikujący). Nieznane pola to 400.
-- `GET /info` daje `{"tee_platform", "protocol_version": "5", "tls_public_key"}`.
+- `GET /info` daje `{"tee_platform", "protocol_version": "6", "tls_public_key"}`; najmu nie podaje.
 - `GET /healthz` daje `ok`.
 
 Błędy to krótki tekst: 400 i 413 dla żądania, 429 ponad limit tempa raportów (z `Retry-After:
@@ -66,9 +72,22 @@ Limity:
 Przy starcie komórka tworzy klucz ECDSA P-384, którego nigdy nie zapisuje, i certyfikat podpisany
 nim samym.
 
-`report_data` raportu zawsze ma znacznik rodzaju (FW-279):
-- bez `bind_tls`: SHA-512(`aura-cell/v1/nonce` ‖ nonce);
-- z `bind_tls`: SHA-512(`aura-cell/v1/tls` ‖ SubjectPublicKeyInfo klucza w DER ‖ nonce).
+`report_data` raportu zawsze ma znacznik rodzaju i najem komórki (FW-279):
+- bez `bind_tls`: SHA-512(`aura-cell/v1/nonce` ‖ najem ‖ nonce);
+- z `bind_tls`: SHA-512(`aura-cell/v1/tls` ‖ najem ‖ SubjectPublicKeyInfo klucza w DER ‖ nonce).
+
+Najem w `report_data` to `u8 długość(owner) ‖ owner ‖ u64be dseq ‖ u32be gseq ‖ u32be oseq ‖
+u8 długość(provider) ‖ provider`: każde pole ma stałą długość albo długość przed sobą, więc dwa różne
+najmy nigdy nie dają tych samych bajtów. Weryfikator wstawia najem, o który sam pytał (z własnego
+zapytania albo z łańcucha), nigdy z odpowiedzi: raport komórki innego najmu, choćby przekazany przez
+najemcę tego samego providera, nie przejdzie.
+
+Granica: najem wiąże raport z najmem wobec najemcy i każdego, kto przekazuje raport, ale nie wobec
+providera. Provider ustawia `AURA_CELL_LEASE` i bez polityki agenta Kata może wejść do kontenera
+komórki. Zanim weryfikator przyjmie pierwszy raport SNP albo TDX, najem i polityka agenta (przypięte
+`AURA_CELL_LEASE`, zakaz exec i copy do aura-cell, jawne pozwolenie na sondę) idą do initdata poda,
+a weryfikator sprawdza HOSTDATA (SNP) albo MRCONFIGID (TDX) względem initdata, które sam odtwarza
+z najmu (open.typ w aura-spec). Do tego czasu raporty SNP i TDX są odrzucane.
 
 Nonce, który wybrał dzwoniący, trafia do raportu tylko pod znacznikiem `nonce`. Raport bez
 wiązania nie przejdzie więc za wiązanie klucza, którego komórka nie ma, nawet gdy dzwoniący poda
@@ -84,13 +103,49 @@ w uzgodnieniu TLS ma ten klucz (SPKI certyfikatu i podpis uzgodnienia). Ważnoś
 nazwy certyfikatu nie sprawdza. Dlatego certyfikat nie kończy się nigdy (`notAfter`
 99991231235959Z, brak daty końca według RFC 5280) i nie jest odnawiany: klucz żyje tyle co proces.
 
+## Nadzorca
+
+`aura-cell` bez argumentów to nadzorca, PID 1 kontenera. Najpierw czyta ustawienia (port, najem,
+źródło raportów): zła konfiguracja kończy start od razu błędem, zanim komórka zajmie port. Potem
+wiąże port 8790 (jak wyżej) i trzyma
+gniazdo przez całe życie kontenera, a raporty podaje część robocza `aura-cell serve`, ten sam plik
+wykonywalny. Bez nadzorcy port byłby wolny od awarii komórki do jej restartu przez kubelet,
+a proces najemcy, który dzieli sieć poda, mógłby go wtedy zająć i odpowiadać jako komórka.
+
+Nasłuchujące gniazdo przychodzi do części roboczej jako fd 0, jak w inetd w trybie `wait`. Nie
+jako fd 3 z `LISTEN_FDS`: aura-cell nie ma kodu `unsafe` (`unsafe_code = "forbid"`), a std
+przekazuje dziecku bez `pre_exec` tylko deskryptory 0–2. `serve` przyjmuje fd 0 tylko wtedy, gdy
+to gniazdo strumieniowe TCP na porcie komórki, które już nasłuchuje (`getsockname`,
+`SO_ACCEPTCONN`); w przeciwnym razie kończy się błędem i nigdy nie wiąże portu sama. Poza tym
+deskryptorem i `waitpid` nadzorca i część robocza nie mają żadnego kanału (gniazdo unix leżałoby
+w przestrzeni sieci, którą dzieli najemca).
+
+Nadzorca nie obsługuje połączeń. Część robocza, która się skończy albo w ogóle nie wystartuje
+(np. brak procesów albo pamięci na `fork`), wraca po przerwie: 100 ms,
+dwa razy dłuższej po każdej kolejnej szybkiej awarii, najwyżej 5 s, i znów 100 ms po minucie
+pracy. Każdy restart trafia do dziennika z licznikiem. Połączenie z przerwy czeka w kolejce gniazda
+na nową część roboczą. SIGTERM i SIGINT nadzorca przekazuje części roboczej, czeka na nią
+najwyżej 10 s, potem ją zabija i kończy się. Jako PID 1 zbiera każde dziecko, które się skończy.
+Część robocza ustawia sobie `oom_score_adj` 1000, więc przy braku pamięci pada ona, a nie
+nadzorca. Klucz TLS powstaje w części roboczej, więc po restarcie jest nowy; klient i tak przypina
+klucz z raportu do swojego nonce. Gdy pada sam nadzorca, kontener restartuje kubelet i okno
+zostaje jak bez nadzorcy, ale nadzorca nie przyjmuje żadnego wejścia z sieci.
+
+`AURA_CELL_PORT` zmienia port; operator go nie ustawia, ustawiają go testy.
+
 ## Sonda
 
-`aura-cell ready` sprawdza, czy port 8790 nasłuchuje i czy każde gniazdo, które na nim nasłuchuje
-(z `/proc/net/tcp` i `/proc/net/tcp6`), jest wśród deskryptorów procesów tego kontenera
-z `/proc`. Nie wystarcza, że ktoś na porcie odpowiada: kontener najemcy dzieli sieć poda
-(AF-Q218 P5) i mógłby słuchać na porcie zamiast komórki albo obok niej w drugiej rodzinie
-adresów (`[::]:8790` z `IPV6_V6ONLY`). Operator używa jej jako sondy startu i gotowości.
+`aura-cell ready` sprawdza trzy rzeczy, a operator używa jej jako sondy startu i gotowości:
+- każde gniazdo, które nasłuchuje na porcie 8790 (z `/proc/net/tcp` i `/proc/net/tcp6`), jest
+  wśród deskryptorów procesów tego kontenera z `/proc`. Nie wystarcza, że ktoś na porcie
+  odpowiada: kontener najemcy dzieli sieć poda (AF-Q218 P5) i mógłby słuchać na porcie zamiast
+  komórki albo obok niej w drugiej rodzinie adresów (`[::]:8790` z `IPV6_V6ONLY`);
+- jest część robocza: dziecko PID 1 z argumentami dokładnie `aura-cell serve`, z tym samym plikiem
+  programu co PID 1 (`/proc/<pid>/exe`) i z jednym z tych nasłuchujących gniazd jako fd 0. Sama
+  sonda to też aura-cell, ale nie to dziecko;
+- część robocza przechodzi pełne uzgodnienie TLS i odpowiada `200` na `GET /healthz`, każdy krok
+  w 400 ms. Kolejka gniazda nadzorcy przyjmuje TCP także w przerwie, więc samo połączenie niczego
+  nie dowodzi. W przerwie komórka jest więc NotReady i brama nie kieruje do niej ruchu.
 
 ## Obraz
 
@@ -134,6 +189,9 @@ Włączy go decyzja o publikacji.
 
 ## Testy
 
-`cargo test`: configfs-tsm na atrapie jądra, sonda na atrapie `/proc`, serwer przez
+`cargo test`: configfs-tsm na atrapie jądra, sonda na atrapie `/proc`, nadzorca jako proces (port
+zajęty dla każdej rodziny adresów i `SO_REUSEPORT` przez całą przerwę po SIGKILL części roboczej,
+połączenie z przerwy obsłużone, przerwy rosnące przy szybkich awariach, sonda bez części roboczej
+NotReady), serwer przez
 prawdziwy TLS z klientem, który przypina klucz jak weryfikator, oraz `report_data` z wektorami
 znanymi FW-279 (`tests/report-data.json`).

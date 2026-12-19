@@ -3,12 +3,13 @@
 //! Komórka przy starcie tworzy klucz ECDSA P-384, którego nigdy nie zapisuje, i certyfikat
 //! podpisany nim samym.
 //!
-//! `report_data` raportu zawsze ma znacznik rodzaju (FW-279): bez `bind_tls` to
-//! [`nonce_data`], SHA-512(`aura-cell/v1/nonce` ‖ nonce), a z `bind_tls` [`tls_data`],
-//! SHA-512(`aura-cell/v1/tls` ‖ SubjectPublicKeyInfo w DER ‖ nonce). Kto zna nonce, wie więc
-//! z raportu z `bind_tls`, że klucz TLS jest w zaświadczonej maszynie, a raportu bez `bind_tls`
-//! nie da się podać za wiązanie: nonce, który dzwoniący wybrał, trafia do raportu tylko pod
-//! znacznikiem `nonce`.
+//! `report_data` raportu zawsze ma znacznik rodzaju i najem komórki (FW-279): bez `bind_tls` to
+//! [`nonce_data`], SHA-512(`aura-cell/v1/nonce` ‖ najem ‖ nonce), a z `bind_tls` [`tls_data`],
+//! SHA-512(`aura-cell/v1/tls` ‖ najem ‖ SubjectPublicKeyInfo w DER ‖ nonce), z najmem
+//! w kodowaniu [`Lease::encode`]. Kto zna nonce, wie więc z raportu z `bind_tls`, że klucz TLS
+//! jest w zaświadczonej maszynie, a raportu bez `bind_tls` nie da się podać za wiązanie: nonce,
+//! który dzwoniący wybrał, trafia do raportu tylko pod znacznikiem `nonce`. Raport komórki innego
+//! najmu nie przejdzie za raport najmu, o który pyta klient.
 //!
 //! Zaufanie niesie wyłącznie raport: klient przypina klucz (SPKI), który raport wiąże z jego
 //! nonce, i sprawdza, że serwer w uzgodnieniu TLS ma ten klucz. Ważności, wystawcy ani nazwy
@@ -23,6 +24,8 @@ use rcgen::{
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha512};
+
+use crate::lease::Lease;
 use thiserror::Error;
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
 
@@ -33,11 +36,16 @@ pub enum BindingError {
     Certificate(#[from] rcgen::Error),
     #[error("the TLS configuration: {0}")]
     Tls(#[from] rustls::Error),
+    #[error("a SubjectPublicKeyInfo of {0} bytes, not the {SPKI_BYTES} of a P-384 key")]
+    Spki(usize),
 }
+
+/// Długość SubjectPublicKeyInfo klucza P-384 w DER: klucza TLS każdej komórki.
+pub const SPKI_BYTES: usize = 120;
 
 /// Klucz TLS tego uruchomienia z certyfikatem.
 pub struct Binding {
-    spki: Vec<u8>,
+    spki: [u8; SPKI_BYTES],
     certificate: CertificateDer<'static>,
     key: PrivatePkcs8KeyDer<'static>,
 }
@@ -69,15 +77,19 @@ impl Binding {
 
         let certificate = params.self_signed(&key)?;
 
+        let spki = key.subject_public_key_info();
         Ok(Binding {
-            spki: key.subject_public_key_info(),
+            spki: spki
+                .as_slice()
+                .try_into()
+                .map_err(|_| BindingError::Spki(spki.len()))?,
             certificate: certificate.der().clone(),
             key: PrivatePkcs8KeyDer::from(key.serialize_der()),
         })
     }
 
     /// SubjectPublicKeyInfo klucza w DER, jak go podaje `/info`.
-    pub fn spki(&self) -> &[u8] {
+    pub fn spki(&self) -> &[u8; SPKI_BYTES] {
         &self.spki
     }
 
@@ -86,9 +98,10 @@ impl Binding {
         &self.certificate
     }
 
-    /// `report_data` raportu związanego z kluczem dla `nonce`: [`tls_data`] tego klucza.
-    pub fn bound(&self, nonce: &[u8; 64]) -> [u8; 64] {
-        tls_data(&self.spki, nonce)
+    /// `report_data` raportu komórki najmu `lease` związanego z kluczem dla `nonce`:
+    /// [`tls_data`] tego klucza.
+    pub fn bound(&self, lease: &Lease, nonce: &[u8; 64]) -> [u8; 64] {
+        tls_data(lease, &self.spki, nonce)
     }
 
     /// Konfiguracja serwera TLS z tym kluczem: dostawca aws-lc-rs, TLS 1.2 i 1.3, ALPN tylko
@@ -115,20 +128,24 @@ pub const NONCE_TAG: &[u8] = b"aura-cell/v1/nonce";
 /// Znacznik `report_data` raportu związanego z kluczem TLS (FW-279).
 pub const TLS_TAG: &[u8] = b"aura-cell/v1/tls";
 
-/// `report_data` raportu bez wiązania z TLS: SHA-512([`NONCE_TAG`] ‖ `nonce`).
-pub fn nonce_data(nonce: &[u8; 64]) -> [u8; 64] {
+/// `report_data` raportu komórki najmu `lease` bez wiązania z TLS: SHA-512([`NONCE_TAG`] ‖
+/// najem ‖ `nonce`).
+pub fn nonce_data(lease: &Lease, nonce: &[u8; 64]) -> [u8; 64] {
     let mut hash = Sha512::new();
     hash.update(NONCE_TAG);
+    hash.update(lease.encode());
     hash.update(nonce);
 
     hash.finalize().into()
 }
 
-/// `report_data` raportu związanego z kluczem: SHA-512([`TLS_TAG`] ‖ `spki` ‖ `nonce`). SPKI
-/// klucza P-384 ma zawsze 120 bajtów, a nonce 64, więc złożenie jest jednoznaczne.
-pub fn tls_data(spki: &[u8], nonce: &[u8; 64]) -> [u8; 64] {
+/// `report_data` raportu komórki najmu `lease` związanego z kluczem: SHA-512([`TLS_TAG`] ‖ najem
+/// ‖ `spki` ‖ `nonce`). Najem niesie własne długości, SPKI klucza P-384 ma zawsze [`SPKI_BYTES`]
+/// bajtów, a nonce 64, więc złożenie jest jednoznaczne.
+pub fn tls_data(lease: &Lease, spki: &[u8; SPKI_BYTES], nonce: &[u8; 64]) -> [u8; 64] {
     let mut hash = Sha512::new();
     hash.update(TLS_TAG);
+    hash.update(lease.encode());
     hash.update(spki);
     hash.update(nonce);
 
@@ -167,11 +184,6 @@ mod tests {
             der.windows(binding.spki().len())
                 .any(|window| window == binding.spki())
         );
-        assert_eq!(
-            binding.spki().len(),
-            120,
-            "the SubjectPublicKeyInfo of a P-384 key"
-        );
     }
 
     #[test]
@@ -196,24 +208,54 @@ mod tests {
         let vectors: serde_json::Value =
             serde_json::from_str(include_str!("../tests/report-data.json")).unwrap();
         let vectors = vectors["vectors"].as_array().unwrap();
-        assert_eq!(vectors.len(), 5);
+        assert_eq!(vectors.len(), 6);
         for vector in vectors {
+            let lease = Lease::parse(vector["lease_text"].as_str().unwrap()).unwrap();
             let nonce: [u8; 64] = hex(vector["nonce"].as_str().unwrap()).try_into().unwrap();
             let want = hex(vector["report_data"].as_str().unwrap());
             let got = match vector["kind"].as_str().unwrap() {
-                "nonce" => nonce_data(&nonce),
-                "tls" => tls_data(&hex(vector["spki"].as_str().unwrap()), &nonce),
+                "nonce" => nonce_data(&lease, &nonce),
+                "tls" => tls_data(
+                    &lease,
+                    &hex(vector["spki"].as_str().unwrap()).try_into().unwrap(),
+                    &nonce,
+                ),
                 kind => panic!("a vector of kind {kind}"),
             };
             assert_eq!(got.as_slice(), want.as_slice(), "{vector}");
         }
     }
 
+    fn lease(at: usize) -> Lease {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/report-data.json")).unwrap();
+        Lease::parse(vectors["vectors"][at]["lease_text"].as_str().unwrap()).unwrap()
+    }
+
     #[test]
     fn the_binding_of_a_cell_is_the_tls_data_of_its_key() {
         let binding = Binding::generate().unwrap();
         let nonce = [9; 64];
-        assert_eq!(binding.bound(&nonce), tls_data(binding.spki(), &nonce));
-        assert_ne!(tls_data(b"key", &nonce), tls_data(b"kex", &nonce));
+        let lease = lease(0);
+        assert_eq!(
+            binding.bound(&lease, &nonce),
+            tls_data(&lease, binding.spki(), &nonce)
+        );
+        assert_ne!(
+            tls_data(&lease, &[1; SPKI_BYTES], &nonce),
+            tls_data(&lease, &[2; SPKI_BYTES], &nonce)
+        );
+    }
+
+    /// Raport komórki jednego najmu nie jest raportem innego, w obu rodzajach.
+    #[test]
+    fn the_report_data_of_another_lease_is_another() {
+        let nonce = [9; 64];
+        let (one, other) = (lease(0), lease(2));
+        assert_ne!(nonce_data(&one, &nonce), nonce_data(&other, &nonce));
+        assert_ne!(
+            tls_data(&one, &[7; 120], &nonce),
+            tls_data(&other, &[7; 120], &nonce)
+        );
     }
 }

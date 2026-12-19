@@ -21,6 +21,7 @@ path = "src/main.rs"
 # na jednym dostawcy kryptografii rustls (aws-lc-rs), bez ring.
 [dependencies]
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+bech32 = { version = "0.11", default-features = false, features = ["alloc"] }
 bytes = "1"
 http = "1"
 http-body-util = "0.1"
@@ -28,6 +29,7 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rustix = { version = "1.1", features = ["process"] }
 rustls = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -41,12 +43,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1", features = ["mount"] }
+rustix = { version = "1.1", features = ["mount", "net"] }
 
 # Klient testów czyta SPKI certyfikatu serwera (rustls-webpki), żeby przypiąć klucz związany raportem.
 [dev-dependencies]
 hyper = { version = "1", features = ["client", "http1"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["alloc"] }
+rustix = { version = "1.1", features = ["net", "process"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time", "io-util"] }
 

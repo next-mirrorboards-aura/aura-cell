@@ -2,8 +2,9 @@
 //!
 //! - `POST /quote` z `{"nonce": <base64 dokładnie 64 bajtów>, "bind_tls": <bool, domyślnie false>}`
 //!   daje `{"report", "cert_chain", "tee_platform", "auxblob", "tls_bound"}`; `report_data`
-//!   raportu to [`crate::binding::nonce_data`] nonce albo, z `bind_tls`,
-//!   [`crate::binding::tls_data`] klucza i nonce (FW-279). Nieznane pola to 400.
+//!   raportu to [`crate::binding::nonce_data`] najmu komórki i nonce albo, z `bind_tls`,
+//!   [`crate::binding::tls_data`] najmu, klucza i nonce (FW-279). Nieznane pola to 400. Odpowiedź
+//!   nie niesie najmu: klient bierze go z własnego zapytania albo z łańcucha.
 //! - `GET /info` daje `{"tee_platform", "protocol_version", "tls_public_key"}`.
 //! - `GET /healthz` daje `ok`.
 //!
@@ -35,12 +36,13 @@ use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
 use crate::binding::{Binding, BindingError, nonce_data};
+use crate::lease::Lease;
 use crate::rate::{Bucket, REPORT_BURST, REPORTS_PER_SECOND};
 use crate::report::Reporter;
 
-/// Wersja protokołu w `/info`: 5 od `report_data` ze znacznikiem rodzaju (FW-279); 4 to sidecar
-/// Go, który niósł nonce bez zmian.
-pub const PROTOCOL_VERSION: &str = "5";
+/// Wersja protokołu w `/info`: 6 od najmu w `report_data`; 5 to `report_data` ze znacznikiem
+/// rodzaju bez najmu (FW-279), a 4 sidecar Go, który niósł nonce bez zmian.
+pub const PROTOCOL_VERSION: &str = "6";
 
 /// Najdłuższe uzgadnianie TLS i najdłuższe czekanie na nagłówki żądania.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -74,12 +76,52 @@ impl Limits {
     };
 }
 
+/// Gniazdo komórki na `port` w środowisku tokio: [`bind`] bez blokowania.
+pub fn listen(port: u16) -> io::Result<TcpListener> {
+    let socket = bind(port)?;
+    socket.set_nonblocking(true)?;
+
+    TcpListener::from_std(socket.into())
+}
+
+/// Gniazdo, które część robocza dostaje od nadzorcy ([`crate::supervisor`]) jako stdin, w środowisku
+/// tokio. Część robocza nigdy nie wiąże portu sama: deskryptor musi być gniazdem TCP, które już
+/// nasłuchuje na `port`, inaczej to błąd.
+pub fn inherited(socket: std::os::fd::OwnedFd, port: u16) -> io::Result<TcpListener> {
+    let socket = socket2::Socket::from(socket);
+    let refuse = |why: String| io::Error::new(io::ErrorKind::InvalidInput, why);
+
+    if socket.r#type()? != socket2::Type::STREAM {
+        return Err(refuse("the inherited socket is not a stream".to_owned()));
+    }
+    let address = socket
+        .local_addr()?
+        .as_socket()
+        .ok_or_else(|| refuse("the inherited socket is not TCP".to_owned()))?;
+    if address.port() != port {
+        return Err(refuse(format!(
+            "the inherited socket is on the port {}, not {port}",
+            address.port()
+        )));
+    }
+    // Apple nie zna SO_ACCEPTCONN; komórka biegnie tylko na Linuksie.
+    #[cfg(target_os = "linux")]
+    if !rustix::net::sockopt::socket_acceptconn(&socket)? {
+        return Err(refuse("the inherited socket does not listen".to_owned()));
+    }
+
+    socket.set_nonblocking(true)?;
+
+    TcpListener::from_std(socket.into())
+}
+
 /// Gniazdo komórki na `port` wszystkich adresów IPv6 i IPv4 naraz (dual-stack, `IPV6_V6ONLY`
 /// wyłączone), jak sidecar Go na `:8790`: proxy API servera łączy się z adresem poda tej rodziny,
 /// która jest w klastrze główna. Gość bez IPv6 dostaje gniazdo samego IPv4, ale tylko gość bez
 /// IPv6: port zajęty choćby w jednej rodzinie (najemca, który dzieli sieć poda, wziął go pierwszy)
-/// to błąd, nie gniazdo jednej rodziny obok cudzego. Musi iść w środowisku tokio.
-pub fn listen(port: u16) -> io::Result<TcpListener> {
+/// to błąd, nie gniazdo jednej rodziny obok cudzego. Gniazdo nasłuchuje i blokuje; nigdy nie ma
+/// `SO_REUSEPORT`, więc nikt nie zwiąże portu obok niego.
+pub fn bind(port: u16) -> io::Result<socket2::Socket> {
     let socket = match dual_stack(port) {
         Ok(socket) => socket,
         Err(error) if !no_ipv6(&error) => return Err(error),
@@ -93,9 +135,8 @@ pub fn listen(port: u16) -> io::Result<TcpListener> {
     };
 
     socket.listen(1024)?;
-    socket.set_nonblocking(true)?;
 
-    TcpListener::from_std(socket.into())
+    Ok(socket)
 }
 
 /// Czy błąd gniazda IPv6 znaczy, że gość nie ma IPv6: jądro bez rodziny IPv6 albo z wyłączonym
@@ -119,6 +160,8 @@ fn dual_stack(port: u16) -> io::Result<socket2::Socket> {
 pub struct Cell {
     pub reporter: Reporter,
     pub binding: Binding,
+    /// Najem komórki z `AURA_CELL_LEASE`, który wiąże każdy raport.
+    pub lease: Lease,
 }
 
 #[derive(Deserialize)]
@@ -269,9 +312,9 @@ async fn quote(
     };
 
     let report_data = if request.bind_tls {
-        cell.binding.bound(&nonce)
+        cell.binding.bound(&cell.lease, &nonce)
     } else {
-        nonce_data(&nonce)
+        nonce_data(&cell.lease, &nonce)
     };
 
     if !reports.take(Instant::now()) {

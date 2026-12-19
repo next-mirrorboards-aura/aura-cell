@@ -1,6 +1,8 @@
-//! `aura-cell`: komórka TEE. Bez argumentów podaje raport atestacji przez HTTPS na porcie
-//! [`aura_cell::PORT`]; `aura-cell ready` to sonda operatora.
+//! `aura-cell`: komórka TEE. Bez argumentów to nadzorca ([`aura_cell::supervisor`]), który wiąże
+//! port komórki i uruchamia część roboczą `aura-cell serve`; ta podaje raport atestacji przez
+//! HTTPS na gnieździe od nadzorcy. `aura-cell ready` to sonda operatora.
 
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -19,60 +21,79 @@ fn main() -> ExitCode {
         .init();
 
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    match arguments.as_slice() {
-        [] => serve(),
-        [command] if command == "ready" => {
-            match aura_cell::ready::ready(Path::new("/proc"), aura_cell::PORT) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    tracing::error!(%error, "not ready");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+    let outcome = match arguments.as_slice() {
+        [] => supervise(),
+        [command] if command == "serve" => serve(),
+        [command] if command == "ready" => ready(),
         _ => {
-            eprintln!("usage: aura-cell [ready]");
-            ExitCode::from(2)
+            eprintln!("usage: aura-cell [serve|ready]");
+            return ExitCode::from(2);
+        }
+    };
+
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!(%error, "aura-cell");
+            ExitCode::FAILURE
         }
     }
 }
 
-fn serve() -> ExitCode {
-    let reporter = match reporter() {
-        Ok(reporter) => reporter,
-        Err(error) => {
-            tracing::error!(%error, "no attestation report");
-            return ExitCode::FAILURE;
-        }
-    };
+type Outcome = Result<(), Box<dyn std::error::Error>>;
 
-    let binding = match Binding::generate() {
-        Ok(binding) => binding,
-        Err(error) => {
-            tracing::error!(%error, "no TLS key");
-            return ExitCode::FAILURE;
-        }
-    };
+fn port() -> Result<u16, config::ConfigError> {
+    config::port(|name| std::env::var(name).ok())
+}
 
-    let runtime = match tokio::runtime::Builder::new_current_thread()
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            tracing::error!(%error, "no runtime");
-            return ExitCode::FAILURE;
-        }
-    };
+}
 
-    let cell = Arc::new(Cell { reporter, binding });
-    match runtime.block_on(run(cell)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            tracing::error!(%error, "the cell stopped");
-            ExitCode::FAILURE
-        }
-    }
+/// Nadzorca: wiąże port i nadzoruje części robocze tego samego pliku wykonywalnego.
+fn supervise() -> Outcome {
+    let port = port()?;
+    // Najem i źródło raportów sprawdza już nadzorca: zła konfiguracja kończy start od razu, zanim
+    // komórka zajmie port, zamiast pętli części roboczych, które padają.
+    config::lease(|name| std::env::var(name).ok())?;
+    config::source(|name| std::env::var(name).ok())?;
+    let program = std::env::current_exe()?;
+    let socket = server::bind(port)?;
+    tracing::info!(port, "holding the port");
+    let runtime = runtime()?;
+
+    runtime.block_on(aura_cell::supervisor::supervise(socket.into(), program))?;
+
+    Ok(())
+}
+
+/// Część robocza: raporty na gnieździe od nadzorcy (stdin).
+fn serve() -> Outcome {
+    let port = port()?;
+    let lease = config::lease(|name| std::env::var(name).ok())?;
+
+    // Część robocza pada pierwsza przy braku pamięci: nadzorca, który trzyma port, zostaje.
+    #[cfg(target_os = "linux")]
+    std::fs::write("/proc/self/oom_score_adj", "1000")?;
+
+    let reporter = reporter()?;
+    let binding = Binding::generate()?;
+    let runtime = runtime()?;
+
+    let socket = std::io::stdin().as_fd().try_clone_to_owned()?;
+    let cell = Arc::new(Cell {
+        reporter,
+        binding,
+        lease,
+    });
+    runtime.block_on(run(socket, port, cell))
+}
+
+/// Sonda: nadzorca jest PID 1 kontenera.
+fn ready() -> Outcome {
+    Ok(aura_cell::ready::ready(Path::new("/proc"), port()?, 1)?)
 }
 
 /// Źródło raportu według ustawień; configfs montuje tylko, gdy operator na to pozwolił, a configfs
@@ -96,12 +117,12 @@ fn reporter() -> Result<Reporter, Box<dyn std::error::Error>> {
     Ok(Reporter::Tsm(tsm))
 }
 
-async fn run(cell: Arc<Cell>) -> Result<(), Box<dyn std::error::Error>> {
+async fn run(socket: std::os::fd::OwnedFd, port: u16, cell: Arc<Cell>) -> Outcome {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
 
-    // Komórka, która nie dostanie portu, kończy się błędem: gdy działa, port jest jej.
-    let listener = server::listen(aura_cell::PORT)?;
+    // Część robocza nigdy nie wiąże portu sama: gniazdo od nadzorcy albo błąd.
+    let listener = server::inherited(socket, port)?;
     let address = listener.local_addr()?;
     tracing::info!(%address, platform = cell.reporter.platform().name(), "serving");
 

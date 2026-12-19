@@ -6,8 +6,15 @@
 //!   configfs kontenerowi).
 //!
 //! Każda inna wartość niż `1` jest błędem, tak samo oba ustawienia naraz.
+//!
+//! - `AURA_CELL_LEASE`: najem komórki (`owner/dseq/gseq/oseq/provider`, [`Lease::parse`]),
+//!   wymagany: komórka bez najmu albo ze złym się nie uruchamia;
+//! - `AURA_CELL_PORT`: port komórki, domyślnie [`crate::PORT`]; operator go nie ustawia, ustawiają
+//!   go testy, które uruchamiają nadzorcę obok siebie.
 
 use thiserror::Error;
+
+use crate::lease::{Lease, LeaseError};
 
 /// Skąd komórka bierze raport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +35,32 @@ pub enum ConfigError {
     },
     #[error("AURA_CELL_DEV and AURA_CELL_MOUNT_CONFIGFS together: a dev cell has no configfs")]
     Both,
+    #[error("no AURA_CELL_LEASE: a cell is always of a lease")]
+    NoLease,
+    #[error("AURA_CELL_LEASE: {0}")]
+    Lease(#[from] LeaseError),
+    #[error("AURA_CELL_PORT is {0:?}; it is a port from 1 to 65535 in decimal or unset")]
+    Port(String),
+}
+
+/// Czyta port komórki przez `lookup`.
+pub fn port(lookup: impl Fn(&str) -> Option<String>) -> Result<u16, ConfigError> {
+    let Some(text) = lookup("AURA_CELL_PORT") else {
+        return Ok(crate::PORT);
+    };
+
+    match text.parse::<u16>() {
+        // Bez zera wiodącego i znaku: to odrzuca też port 0.
+        Ok(port) if !text.starts_with(['0', '+']) => Ok(port),
+        _ => Err(ConfigError::Port(text)),
+    }
+}
+
+/// Czyta najem komórki przez `lookup`.
+pub fn lease(lookup: impl Fn(&str) -> Option<String>) -> Result<Lease, ConfigError> {
+    let text = lookup("AURA_CELL_LEASE").ok_or(ConfigError::NoLease)?;
+
+    Ok(Lease::parse(&text)?)
 }
 
 /// Czyta ustawienia przez `lookup` (w programie zmienne środowiska).
@@ -64,6 +97,56 @@ mod tests {
                 .find(|(n, _)| *n == name)
                 .map(|(_, v)| (*v).to_owned())
         })
+    }
+
+    /// Port jest liczbą od 1 bez zer wiodących; bez zmiennej to port komórki.
+    #[test]
+    fn the_port_is_the_port_of_the_cell_or_a_number() {
+        let lookup = |value: Option<&'static str>| {
+            move |name: &str| {
+                (name == "AURA_CELL_PORT")
+                    .then(|| value.map(str::to_owned))
+                    .flatten()
+            }
+        };
+        assert_eq!(port(lookup(None)), Ok(crate::PORT));
+        assert_eq!(port(lookup(Some("1"))), Ok(1));
+        assert_eq!(port(lookup(Some("65535"))), Ok(65535));
+        for bad in [
+            "", "0", "08790", "+8790", "65536", "-1", " 8790", "8790 ", "x",
+        ] {
+            assert_eq!(
+                port(lookup(Some(bad))),
+                Err(ConfigError::Port(bad.to_owned())),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// Najem jest wymagany i ma jedyną formę.
+    #[test]
+    fn the_lease_is_there_and_of_the_chain() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/report-data.json")).unwrap();
+        let text = vectors["vectors"][0]["lease_text"].as_str().unwrap();
+
+        let lookup = |value: Option<&str>| {
+            let value = value.map(str::to_owned);
+            move |name: &str| (name == "AURA_CELL_LEASE").then(|| value.clone()).flatten()
+        };
+        assert_eq!(
+            lease(lookup(Some(text))).map(|lease| lease.to_string()),
+            Ok(text.to_owned())
+        );
+        assert_eq!(lease(lookup(None)), Err(ConfigError::NoLease));
+        assert!(matches!(
+            lease(lookup(Some(&format!("{text}/0")))),
+            Err(ConfigError::Lease(_))
+        ));
+        assert!(matches!(
+            lease(lookup(Some(""))),
+            Err(ConfigError::Lease(_))
+        ));
     }
 
     #[test]
