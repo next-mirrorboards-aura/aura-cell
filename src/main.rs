@@ -1,7 +1,6 @@
 //! `aura-cell`: komórka TEE. Bez argumentów podaje raport atestacji przez HTTPS na porcie
 //! [`aura_cell::PORT`]; `aura-cell ready` to sonda operatora.
 
-use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -9,7 +8,7 @@ use std::sync::Arc;
 use aura_cell::binding::Binding;
 use aura_cell::config::{self, Source};
 use aura_cell::report::{self, Reporter, System, TSM_REPORT, Tsm};
-use aura_cell::server::{self, Cell};
+use aura_cell::server::{self, Cell, Limits};
 use tokio::signal::unix::{SignalKind, signal};
 
 fn main() -> ExitCode {
@@ -102,8 +101,8 @@ async fn run(cell: Arc<Cell>) -> Result<(), Box<dyn std::error::Error>> {
     let mut interrupt = signal(SignalKind::interrupt())?;
 
     // Komórka, która nie dostanie portu, kończy się błędem: gdy działa, port jest jej.
-    let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, aura_cell::PORT));
-    let listener = tokio::net::TcpListener::bind(address).await?;
+    let listener = server::listen(aura_cell::PORT)?;
+    let address = listener.local_addr()?;
     tracing::info!(%address, platform = cell.reporter.platform().name(), "serving");
 
     let shutdown = async move {
@@ -114,7 +113,7 @@ async fn run(cell: Arc<Cell>) -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("stopping");
     };
 
-    server::serve(listener, cell, shutdown).await?;
+    server::serve(listener, cell, Limits::CELL, shutdown).await?;
 
     Ok(())
 }

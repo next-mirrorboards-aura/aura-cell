@@ -43,10 +43,21 @@ Każda inna wartość niż `1` to błąd startu, tak samo oba ustawienia naraz.
 - `GET /info` daje `{"tee_platform", "protocol_version": "4", "tls_public_key"}`.
 - `GET /healthz` daje `ok`.
 
-Błędy to krótki tekst: 400 i 413 dla żądania, 503, gdy nie ma raportu (szczegół idzie tylko do
-dziennika), 404 i 405. HTTP/1.1, TLS 1.2 i 1.3 przez rustls z aws-lc-rs; ALPN ogłasza tylko
-`http/1.1`, więc klient, który prosi wyłącznie o h2, dostaje błąd uzgodnienia, a nie ciche
-zejście protokołu. Uzgodnienie TLS i nagłówki mają 10 s, połączeń naraz jest najwyżej 64.
+Błędy to krótki tekst: 400 i 413 dla żądania, 429 ponad limit tempa raportów (z `Retry-After:
+1`), 503, gdy nie ma raportu (szczegół idzie tylko do dziennika), 404 i 405. HTTP/1.1, TLS 1.2
+i 1.3 przez rustls z aws-lc-rs; ALPN ogłasza tylko `http/1.1`, więc klient, który prosi wyłącznie
+o h2, dostaje błąd uzgodnienia, a nie ciche zejście protokołu.
+
+Komórka słucha na `[::]:8790` z wyłączonym `IPV6_V6ONLY`, czyli na IPv6 i IPv4 naraz, jak sidecar
+Go na `:8790`. Gość bez IPv6 dostaje gniazdo samego IPv4.
+
+Limity:
+- uzgodnienie TLS i nagłówki mają po 10 s, a całe połączenie 30 s;
+- połączenie niesie jedno żądanie (bez keep-alive), więc połączenie, które sączy ciało, nie
+  trzyma miejsca dłużej;
+- połączeń naraz jest najwyżej 64;
+- raportów jest najwyżej 4 na sekundę, z zapasem 8 naraz. PSP (SNP) i QGS (TDX) są wspólne dla
+  wszystkich maszyn hosta, więc najemca nie może zasypać ich raportami przez `localhost`.
 
 ## Klucz TLS i zaufanie
 
@@ -62,9 +73,11 @@ nazwy certyfikatu nie sprawdza. Dlatego certyfikat nie kończy się nigdy (`notA
 
 ## Sonda
 
-`aura-cell ready` sprawdza, czy port 8790 nasłuchuje w procesie tego kontenera (gniazdo
-z `/proc/net/tcp*` wśród deskryptorów procesów z `/proc`), a nie tylko, czy ktoś na nim odpowiada:
-kontener najemcy dzieli sieć poda (AF-Q218 P5). Operator używa jej jako sondy startu i gotowości.
+`aura-cell ready` sprawdza, czy port 8790 nasłuchuje i czy każde gniazdo, które na nim nasłuchuje
+(z `/proc/net/tcp` i `/proc/net/tcp6`), jest wśród deskryptorów procesów tego kontenera
+z `/proc`. Nie wystarcza, że ktoś na porcie odpowiada: kontener najemcy dzieli sieć poda
+(AF-Q218 P5) i mógłby słuchać na porcie zamiast komórki albo obok niej w drugiej rodzinie
+adresów (`[::]:8790` z `IPV6_V6ONLY`). Operator używa jej jako sondy startu i gotowości.
 
 ## Obraz
 
@@ -78,7 +91,8 @@ image/fetch.sh vendor                  # źródła zależności z Cargo.lock (z 
 image/build.sh vendor out              # obraz linux/amd64 w układzie OCI out/, wypisuje digest
 ```
 
-`fetch.sh` z ustawionym `CARGO_HOME` bierze crate'y z jego rejestru bez sieci. `build.sh` buduje
+`fetch.sh` z ustawionym `CARGO_HOME` bierze crate'y z jego rejestru bez sieci. Idzie w wariancie
+obrazu budowania dla platformy tego komputera, bo źródła od niej nie zależą. `build.sh` buduje
 `linux/amd64` (maszyny TEE) albo, z trzecim argumentem `arm64`, `linux/arm64` (localnet na Macu).
 Całość idzie w obrazie budowania przypiętym digestem w `image/builder`. Budowa ma `--network
 none`, a repozytorium i `vendor/` są w kontenerze tylko do odczytu. Wynik wraca jako tar na
@@ -87,9 +101,13 @@ standardowe wyjście, więc wszystko poza `docker` dzieje się w przypiętym obr
 `usr/local/bin/aura-cell` bez bazy i bez kompresji, z `ENTRYPOINT` na binarkę. Od bajtów obrazu
 nie zależy nic poza commitem i architekturą: ścieżki (`/src`, `/vendor`, `/tmp`), czasy (0),
 właściciel (0:0), prawa, kolejność wpisów i JSON są stałe. Nie zależy od nich też użytkownik
-kontenera (`AURA_CELL_BUILD_USER`), ścieżka repozytorium ani to, czy `vendor/` przyszedł z sieci,
-czy z rejestru. Heavy sprawdza to w każdym przebiegu z e2e (`e2e-cell-image`). axmx buduje obraz
-localnetu tym samym przepisem.
+kontenera (`AURA_CELL_BUILD_USER`) ani to, czy `vendor/` przyszedł z sieci, czy z rejestru.
+Ścieżka repozytorium na tym komputerze też nie ma znaczenia, i to z założenia przepisu:
+w kontenerze repozytorium jest zawsze w `/src`, a `vendor/` w `/vendor`. Heavy sprawdza to
+w każdym przebiegu z e2e (`e2e-cell-image`): dwie budowy z dwóch klonów, jako dwaj użytkownicy,
+jedna z `vendor/` z rejestru, druga z `vendor/` pobranego z sieci do osobnego `CARGO_HOME`.
+Atestowany jest tylko obraz amd64. Obraz arm64 to localnet na Macu, którego heavy nie porównuje.
+axmx buduje obraz localnetu tym samym przepisem.
 
 Digest wypisany przez `build.sh` porównuje się z digestem, który przypina polityka komórki.
 Raport SEV-SNP albo TDX nie niesie jednak skrótu obrazu kontenera: mierzy start maszyny (firmware,

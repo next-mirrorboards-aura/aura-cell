@@ -7,13 +7,19 @@
 //! - `GET /info` daje `{"tee_platform", "protocol_version", "tls_public_key"}`.
 //! - `GET /healthz` daje `ok`.
 //!
-//! Błędy to krótki tekst (`text/plain`): 400 i 413 dla żądania, 503, gdy nie ma raportu (szczegół
-//! idzie tylko do dziennika), 404 i 405.
+//! Błędy to krótki tekst (`text/plain`): 400 i 413 dla żądania, 429 ponad limit tempa raportów
+//! ([`crate::rate`]), 503, gdy nie ma raportu (szczegół idzie tylko do dziennika), 404 i 405.
+//!
+//! Każde połączenie niesie jedno żądanie (bez keep-alive) i ma [`Limits::connection`] na całość:
+//! uzgodnienie TLS, żądanie z ciałem i odpowiedź. Połączenie, które sączy ciało, nie trzyma więc
+//! miejsca z [`MAX_CONNECTIONS`] dłużej.
 
 use std::convert::Infallible;
 use std::future::Future;
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -29,6 +35,7 @@ use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
 use crate::binding::{Binding, BindingError};
+use crate::rate::{Bucket, REPORT_BURST, REPORTS_PER_SECOND};
 use crate::report::Reporter;
 
 /// Wersja protokołu w `/info`.
@@ -42,6 +49,60 @@ pub const MAX_CONNECTIONS: usize = 64;
 
 /// Największe ciało żądania: `/quote` ma około 110 bajtów.
 pub const MAX_BODY: usize = 4096;
+
+/// Najdłuższe całe połączenie: raport idzie w ułamku sekundy, a TDX przez QGS w kilka sekund.
+pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Limity serwera: [`Limits::CELL`] w komórce, krótsze w testach.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Najdłuższe całe połączenie.
+    pub connection: Duration,
+    /// Raporty na sekundę.
+    pub reports_per_second: u32,
+    /// Najwięcej raportów naraz.
+    pub report_burst: u32,
+}
+
+impl Limits {
+    /// Limity komórki.
+    pub const CELL: Limits = Limits {
+        connection: CONNECTION_TIMEOUT,
+        reports_per_second: REPORTS_PER_SECOND,
+        report_burst: REPORT_BURST,
+    };
+}
+
+/// Gniazdo komórki na `port` wszystkich adresów IPv6 i IPv4 naraz (dual-stack, `IPV6_V6ONLY`
+/// wyłączone), jak sidecar Go na `:8790`: proxy API servera łączy się z adresem poda tej rodziny,
+/// która jest w klastrze główna. Gość bez IPv6 dostaje gniazdo samego IPv4. Musi iść w środowisku
+/// tokio.
+pub fn listen(port: u16) -> io::Result<TcpListener> {
+    let socket = match dual_stack(port) {
+        Ok(socket) => socket,
+        Err(error) => {
+            tracing::warn!(%error, "no IPv6, IPv4 alone");
+            let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+            socket.set_reuse_address(true)?;
+            socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
+            socket
+        }
+    };
+
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+
+    TcpListener::from_std(socket.into())
+}
+
+fn dual_stack(port: u16) -> io::Result<socket2::Socket> {
+    let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)?;
+    socket.set_only_v6(false)?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
+
+    Ok(socket)
+}
 
 /// Komórka: źródło raportu i klucz TLS.
 #[derive(Debug)]
@@ -75,14 +136,20 @@ struct InfoResponse<'a> {
     tls_public_key: String,
 }
 
-/// Obsługuje połączenia z `listener`, aż skończy się `shutdown`.
+/// Obsługuje połączenia z `listener` w granicach `limits`, aż skończy się `shutdown`.
 pub async fn serve(
     listener: TcpListener,
     cell: Arc<Cell>,
+    limits: Limits,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), BindingError> {
     let acceptor = TlsAcceptor::from(Arc::new(cell.binding.server_config()?));
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let reports = Arc::new(Bucket::new(
+        limits.reports_per_second,
+        limits.report_burst,
+        Instant::now(),
+    ));
     tokio::pin!(shutdown);
 
     loop {
@@ -106,38 +173,49 @@ pub async fn serve(
 
         let acceptor = acceptor.clone();
         let cell = Arc::clone(&cell);
+        let reports = Arc::clone(&reports);
         tokio::spawn(async move {
             let _slot = slot;
-            let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-                Ok(Ok(tls)) => tls,
-                Ok(Err(error)) => {
-                    tracing::debug!(%peer, %error, "TLS handshake");
-                    return;
-                }
-                Err(_) => {
-                    tracing::debug!(%peer, "TLS handshake timed out");
-                    return;
-                }
-            };
-
-            let service = service_fn(move |request| handle(Arc::clone(&cell), request));
-            let connection = hyper::server::conn::http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(HANDSHAKE_TIMEOUT)
-                .serve_connection(TokioIo::new(tls), service);
-            if let Err(error) = connection.await {
-                tracing::debug!(%peer, %error, "connection");
+            let connection = connect(acceptor, stream, cell, reports);
+            match tokio::time::timeout(limits.connection, connection).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::debug!(%peer, %error, "connection"),
+                Err(_) => tracing::debug!(%peer, "the connection timed out"),
             }
         });
     }
 }
 
+/// Jedno połączenie: uzgodnienie TLS najwyżej [`HANDSHAKE_TIMEOUT`], potem jedno żądanie.
+async fn connect(
+    acceptor: TlsAcceptor,
+    stream: tokio::net::TcpStream,
+    cell: Arc<Cell>,
+    reports: Arc<Bucket>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+        .await
+        .map_err(|_| "the TLS handshake timed out")??;
+
+    let service =
+        service_fn(move |request| handle(Arc::clone(&cell), Arc::clone(&reports), request));
+    hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HANDSHAKE_TIMEOUT)
+        .keep_alive(false)
+        .serve_connection(TokioIo::new(tls), service)
+        .await?;
+
+    Ok(())
+}
+
 async fn handle(
     cell: Arc<Cell>,
+    reports: Arc<Bucket>,
     request: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let response = match (request.uri().path(), request.method()) {
-        ("/quote", &Method::POST) => quote(&cell, request).await,
+        ("/quote", &Method::POST) => quote(&cell, &reports, request).await,
         ("/info", &Method::GET) => info(&cell),
         ("/healthz", &Method::GET) => text(StatusCode::OK, "ok"),
         ("/quote" | "/info" | "/healthz", _) => {
@@ -149,7 +227,11 @@ async fn handle(
     Ok(response)
 }
 
-async fn quote(cell: &Arc<Cell>, request: Request<Incoming>) -> Response<Full<Bytes>> {
+async fn quote(
+    cell: &Arc<Cell>,
+    reports: &Bucket,
+    request: Request<Incoming>,
+) -> Response<Full<Bytes>> {
     let body = match Limited::new(request.into_body(), MAX_BODY).collect().await {
         Ok(body) => body.to_bytes(),
         Err(error) if error.is::<http_body_util::LengthLimitError>() => {
@@ -181,6 +263,14 @@ async fn quote(cell: &Arc<Cell>, request: Request<Incoming>) -> Response<Full<By
     } else {
         nonce
     };
+
+    if !reports.take(Instant::now()) {
+        let mut response = text(StatusCode::TOO_MANY_REQUESTS, "too many reports");
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+        return response;
+    }
 
     let worker = Arc::clone(cell);
     let evidence =

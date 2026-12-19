@@ -5,11 +5,13 @@
 //!   bez TEE (localnet);
 //! - [`binding`]: klucz TLS tego uruchomienia i powiązanie raportu z nim;
 //! - [`server`]: `POST /quote`, `GET /info` i `GET /healthz` przez HTTPS;
+//! - [`rate`]: limit tempa raportów;
 //! - [`ready`]: sonda operatora, czy port trzyma proces tego kontenera;
 //! - [`config`]: ustawienia `AURA_CELL_*` od operatora.
 
 pub mod binding;
 pub mod config;
+pub mod rate;
 pub mod ready;
 pub mod report;
 pub mod server;

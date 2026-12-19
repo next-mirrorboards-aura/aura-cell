@@ -1,10 +1,11 @@
-//! Sonda operatora `aura-cell ready` (AF-Q218 P5): czy port komórki nasłuchuje w procesie tego
-//! kontenera.
+//! Sonda operatora `aura-cell ready` (AF-Q218 P5): czy port komórki nasłuchuje tylko w procesach
+//! tego kontenera.
 //!
 //! Kontener najemcy dzieli sieć poda i może nasłuchiwać na porcie, gdy komórka nie nasłuchuje,
-//! ale nie dzieli jej procesów. Gniazdo, które nasłuchuje na porcie (z `net/tcp` i `net/tcp6`),
-//! musi więc być jednym z deskryptorów procesu, który `proc` tu pokazuje. Sama odpowiedź na
-//! porcie niczego nie dowodzi.
+//! albo obok niej w drugiej rodzinie adresów (np. `[::]:8790` z `IPV6_V6ONLY`), ale nie dzieli
+//! jej procesów. Każde gniazdo, które nasłuchuje na porcie (z `net/tcp` i `net/tcp6`), musi więc
+//! być jednym z deskryptorów procesu, który `proc` tu pokazuje. Sama odpowiedź na porcie niczego
+//! nie dowodzi.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -20,7 +21,7 @@ const LISTEN: &str = "0A";
 pub enum ReadyError {
     #[error("nothing listens on the port {0}")]
     Nothing(u16),
-    #[error("the port {0} listens in no process of the cell")]
+    #[error("the port {0} listens in a process outside the cell")]
     NotOurs(u16),
     #[error("{path}: {source}")]
     Read { path: PathBuf, source: io::Error },
@@ -28,7 +29,7 @@ pub enum ReadyError {
     Line { path: PathBuf, fields: usize },
 }
 
-/// Sprawdza, czy `port` nasłuchuje w procesie widocznym w `proc`.
+/// Sprawdza, czy `port` nasłuchuje, i to tylko w procesach widocznych w `proc`.
 pub fn ready(proc: &Path, port: u16) -> Result<(), ReadyError> {
     let mut inodes = BTreeSet::new();
     for table in ["net/tcp", "net/tcp6"] {
@@ -44,6 +45,17 @@ pub fn ready(proc: &Path, port: u16) -> Result<(), ReadyError> {
         return Err(ReadyError::Nothing(port));
     }
 
+    let ours = sockets(proc)?;
+    if inodes.iter().all(|inode| ours.contains(inode)) {
+        return Ok(());
+    }
+
+    Err(ReadyError::NotOurs(port))
+}
+
+/// Węzły gniazd wśród deskryptorów procesów widocznych w `proc`.
+fn sockets(proc: &Path) -> Result<BTreeSet<String>, ReadyError> {
+    let mut ours = BTreeSet::new();
     let processes = std::fs::read_dir(proc).map_err(|source| ReadyError::Read {
         path: proc.to_owned(),
         source,
@@ -72,14 +84,13 @@ pub fn ready(proc: &Path, port: u16) -> Result<(), ReadyError> {
             if let Some(inode) = target
                 .strip_prefix("socket:[")
                 .and_then(|rest| rest.strip_suffix(']'))
-                && inodes.contains(inode)
             {
-                return Ok(());
+                ours.insert(inode.to_owned());
             }
         }
     }
 
-    Err(ReadyError::NotOurs(port))
+    Ok(ours)
 }
 
 /// Węzły gniazd tablicy `text`, które nasłuchują na `port`.
@@ -182,6 +193,28 @@ mod tests {
             ready(proc.path(), 8790),
             Err(ReadyError::NotOurs(8790))
         ));
+    }
+
+    #[test]
+    fn a_socket_of_another_container_next_to_ours_is_not_ready() {
+        // Najemca na [::]:8790 z IPV6_V6ONLY obok komórki na IPv4.
+        let proc = proc(
+            &[line("00000000:2256", LISTEN, "4242")],
+            Some(&[line("00000000000000000000000000000000:2256", LISTEN, "77")]),
+            &[("1", &["socket:[4242]"])],
+        );
+        assert!(matches!(
+            ready(proc.path(), 8790),
+            Err(ReadyError::NotOurs(8790))
+        ));
+
+        // Oba gniazda komórki: gotowa.
+        let proc = self::proc(
+            &[line("00000000:2256", LISTEN, "4242")],
+            Some(&[line("00000000000000000000000000000000:2256", LISTEN, "77")]),
+            &[("1", &["socket:[4242]"]), ("2", &["socket:[77]"])],
+        );
+        ready(proc.path(), 8790).unwrap();
     }
 
     #[test]

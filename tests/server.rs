@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use aura_cell::binding::{Binding, bound};
 use aura_cell::report::{Configfs, Reporter, Tsm};
-use aura_cell::server::{Cell, serve};
+use aura_cell::server::{Cell, Limits, listen, serve};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
@@ -21,6 +21,7 @@ use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_t
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -81,6 +82,10 @@ struct Running {
 
 impl Running {
     async fn start(reporter: Reporter) -> Running {
+        Running::start_with(reporter, Limits::CELL).await
+    }
+
+    async fn start_with(reporter: Reporter, limits: Limits) -> Running {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let cell = Arc::new(Cell {
@@ -89,7 +94,7 @@ impl Running {
         });
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            serve(listener, cell, async move {
+            serve(listener, cell, limits, async move {
                 let _ = stopped.await;
             })
             .await
@@ -502,4 +507,123 @@ async fn the_cell_speaks_only_http_1_1() {
     assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
 
     cell.stop().await;
+}
+
+/// Połączenie TLS z komórką bez HTTP: test sam pisze bajty żądania.
+async fn raw(address: SocketAddr) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let (config, _) = client(&[b"http/1.1"]);
+    let stream = TcpStream::connect(address).await.unwrap();
+    TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("aura-cell").unwrap(), stream)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn reports_past_the_rate_are_429_and_the_rest_is_served() {
+    let limits = Limits {
+        reports_per_second: 1,
+        report_burst: 2,
+        ..Limits::CELL
+    };
+    let cell = Running::start_with(Reporter::Dev, limits).await;
+
+    for n in 0..2 {
+        let answer = call(cell.address, "POST", "/quote", &quote_body(None)).await;
+        assert_eq!(answer.status, 200, "report {n} of the burst");
+    }
+
+    let answer = call(cell.address, "POST", "/quote", &quote_body(None)).await;
+    assert_eq!(
+        (answer.status, answer.text().as_str()),
+        (429, "too many reports")
+    );
+
+    // Żądanie, które nie jest raportem, nie bierze żetonu, a inne ścieżki idą dalej.
+    let answer = call(cell.address, "POST", "/quote", b"{}").await;
+    assert_eq!(answer.status, 400);
+    assert_eq!(call(cell.address, "GET", "/info", b"").await.status, 200);
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let answer = call(cell.address, "POST", "/quote", &quote_body(None)).await;
+    assert_eq!(answer.status, 200, "a report a second later");
+
+    cell.stop().await;
+}
+
+#[tokio::test]
+async fn a_connection_that_holds_back_its_body_is_cut_off() {
+    let limits = Limits {
+        connection: Duration::from_millis(500),
+        ..Limits::CELL
+    };
+    let cell = Running::start_with(Reporter::Dev, limits).await;
+
+    let mut tls = raw(cell.address).await;
+    tls.write_all(
+        b"POST /quote HTTP/1.1\r\nhost: aura-cell\r\ncontent-length: 100\r\n\r\n{\"nonce\"",
+    )
+    .await
+    .unwrap();
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut rest))
+        .await
+        .expect("the cell closes the connection");
+    assert!(
+        read.is_err() || rest.is_empty(),
+        "an answer to half a body: {}",
+        String::from_utf8_lossy(&rest)
+    );
+
+    cell.stop().await;
+}
+
+#[tokio::test]
+async fn a_connection_carries_one_request() {
+    let cell = Running::start(Reporter::Dev).await;
+
+    let mut tls = raw(cell.address).await;
+    tls.write_all(b"GET /healthz HTTP/1.1\r\nhost: aura-cell\r\n\r\nGET /healthz HTTP/1.1\r\nhost: aura-cell\r\n\r\n")
+        .await
+        .unwrap();
+    let mut answers = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut answers))
+        .await
+        .expect("the cell closes the connection")
+        .ok();
+    let answers = String::from_utf8_lossy(&answers);
+    assert_eq!(answers.matches("HTTP/1.1 200").count(), 1, "{answers}");
+    assert!(answers.contains("connection: close"), "{answers}");
+
+    cell.stop().await;
+}
+
+#[tokio::test]
+async fn the_cell_listens_on_ipv6_and_ipv4_at_once() {
+    let listener = listen(0).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cell = Arc::new(Cell {
+        reporter: Reporter::Dev,
+        binding: Binding::generate().unwrap(),
+    });
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        serve(listener, cell, Limits::CELL, async move {
+            let _ = stopped.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    for address in ["127.0.0.1", "::1"] {
+        let address = SocketAddr::new(address.parse().unwrap(), port);
+        assert_eq!(
+            call(address, "GET", "/healthz", b"").await.status,
+            200,
+            "{address}"
+        );
+    }
+
+    stop.send(()).unwrap();
+    task.await.unwrap();
 }
