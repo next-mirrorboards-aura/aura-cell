@@ -1,0 +1,42 @@
+[package]
+name = "aura-cell"
+description = "Komórka TEE Aury: podaje raport atestacji maszyny poufnej (configfs-tsm, SEV-SNP i TDX) przez HTTPS z kluczem efemerycznym, który raport wiąże (AF-Q225)."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "aura-cell"
+path = "src/main.rs"
+
+[dependencies]
+base64 = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt", "signal", "sync", "time"] }
+tokio-rustls = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["mount"] }
+
+[dev-dependencies]
+hyper = { workspace = true, features = ["client", "http1"] }
+rustls-webpki = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time", "io-util"] }
+
+[lints]
+workspace = true
