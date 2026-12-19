@@ -49,7 +49,9 @@ i 1.3 przez rustls z aws-lc-rs; ALPN ogłasza tylko `http/1.1`, więc klient, kt
 o h2, dostaje błąd uzgodnienia, a nie ciche zejście protokołu.
 
 Komórka słucha na `[::]:8790` z wyłączonym `IPV6_V6ONLY`, czyli na IPv6 i IPv4 naraz, jak sidecar
-Go na `:8790`. Gość bez IPv6 dostaje gniazdo samego IPv4.
+Go na `:8790`. Gniazdo samego IPv4 dostaje tylko gość bez IPv6 (`EAFNOSUPPORT`, `EADDRNOTAVAIL`).
+Port zajęty choćby w jednej rodzinie kończy komórkę błędem: najemca dzieli sieć poda, więc
+gniazdo jednej rodziny obok jego gniazda w drugiej oddałoby mu część połączeń.
 
 Limity:
 - uzgodnienie TLS i nagłówki mają po 10 s, a całe połączenie 30 s;

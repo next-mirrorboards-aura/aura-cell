@@ -76,11 +76,13 @@ impl Limits {
 
 /// Gniazdo komórki na `port` wszystkich adresów IPv6 i IPv4 naraz (dual-stack, `IPV6_V6ONLY`
 /// wyłączone), jak sidecar Go na `:8790`: proxy API servera łączy się z adresem poda tej rodziny,
-/// która jest w klastrze główna. Gość bez IPv6 dostaje gniazdo samego IPv4. Musi iść w środowisku
-/// tokio.
+/// która jest w klastrze główna. Gość bez IPv6 dostaje gniazdo samego IPv4, ale tylko gość bez
+/// IPv6: port zajęty choćby w jednej rodzinie (najemca, który dzieli sieć poda, wziął go pierwszy)
+/// to błąd, nie gniazdo jednej rodziny obok cudzego. Musi iść w środowisku tokio.
 pub fn listen(port: u16) -> io::Result<TcpListener> {
     let socket = match dual_stack(port) {
         Ok(socket) => socket,
+        Err(error) if !no_ipv6(&error) => return Err(error),
         Err(error) => {
             tracing::warn!(%error, "no IPv6, IPv4 alone");
             let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
@@ -94,6 +96,13 @@ pub fn listen(port: u16) -> io::Result<TcpListener> {
     socket.set_nonblocking(true)?;
 
     TcpListener::from_std(socket.into())
+}
+
+/// Czy błąd gniazda IPv6 znaczy, że gość nie ma IPv6: jądro bez rodziny IPv6 albo z wyłączonym
+/// adresem `::`.
+fn no_ipv6(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::AddrNotAvailable
+        || error.raw_os_error() == Some(libc::EAFNOSUPPORT)
 }
 
 fn dual_stack(port: u16) -> io::Result<socket2::Socket> {
@@ -327,4 +336,25 @@ fn respond(status: StatusCode, content_type: &'static str, body: Bytes) -> Respo
     );
 
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_guest_without_ipv6_falls_back_to_ipv4() {
+        for (errno, alone) in [
+            (libc::EAFNOSUPPORT, true),
+            (libc::EADDRNOTAVAIL, true),
+            (libc::EADDRINUSE, false),
+            (libc::EACCES, false),
+        ] {
+            assert_eq!(
+                no_ipv6(&io::Error::from_raw_os_error(errno)),
+                alone,
+                "{errno}"
+            );
+        }
+    }
 }

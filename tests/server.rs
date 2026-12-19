@@ -605,6 +605,31 @@ async fn a_connection_carries_one_request() {
     cell.stop().await;
 }
 
+// A port another socket of the pod took first, in either family, is an error: the cell never
+// listens in one family next to a tenant in the other.
+#[tokio::test]
+async fn the_cell_refuses_a_port_the_tenant_took_first() {
+    let tenant = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
+    tenant.set_only_v6(true).unwrap();
+    tenant.set_reuse_address(true).unwrap();
+    tenant
+        .bind(&std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)).into())
+        .unwrap();
+    tenant.listen(8).unwrap();
+    let port = tenant.local_addr().unwrap().as_socket().unwrap().port();
+    let error = listen(port).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse, "{error}");
+
+    // Linux, the system of the cell, refuses `[::]` next to `0.0.0.0` on one port; BSD and macOS
+    // let both bind.
+    if cfg!(target_os = "linux") {
+        let tenant = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = tenant.local_addr().unwrap().port();
+        let error = listen(port).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse, "{error}");
+    }
+}
+
 #[tokio::test]
 async fn the_cell_listens_on_ipv6_and_ipv4_at_once() {
     let listener = listen(0).unwrap();
