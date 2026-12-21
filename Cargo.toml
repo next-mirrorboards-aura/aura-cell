@@ -66,4 +66,5 @@ all = { level = "warn", priority = -1 }
 # Bez debug-assertions: tylko build testów czyta AURA_CELL_PORT i AURA_CELL_GUARD_PORT
 # (src/config.rs), a obraz zawsze słucha na swoich portach.
 [profile.release]
+debug-assertions = false
 strip = true
