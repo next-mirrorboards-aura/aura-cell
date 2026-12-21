@@ -128,6 +128,37 @@ pub const NONCE_TAG: &[u8] = b"aura-cell/v1/nonce";
 /// Znacznik `report_data` raportu związanego z kluczem TLS (FW-279).
 pub const TLS_TAG: &[u8] = b"aura-cell/v1/tls";
 
+/// Znacznik `report_data` raportu związanego z kluczem HPKE, którym komórka przyjmuje sekrety
+/// usługi (FW-304).
+pub const SECRETS_TAG: &[u8] = b"aura-cell/v1/secrets";
+
+/// `report_data` raportu komórki najmu `lease`, która przyjmuje sekrety usługi `service` (nazwa
+/// łańcucha Mirrorboards według FW-101, np. `mania/echo`, najwyżej 65 bajtów) kluczem HPKE
+/// `hpke_key` (X25519) zestawu algorytmów `suite` (FW-209): SHA-512([`SECRETS_TAG`] ‖ najem ‖
+/// u8 len(service) ‖ service ‖ u64be suite ‖ `hpke_key` ‖ `nonce`). Najem i usługa niosą własne
+/// długości, a reszta ma stałe, więc złożenie jest jednoznaczne. Te same bajty liczy
+/// `attestation.SecretsData` SDK Go i moduł `cell` SDK aury w Rust.
+pub fn secrets_data(
+    lease: &Lease,
+    service: &str,
+    suite: u64,
+    hpke_key: &[u8; 32],
+    nonce: &[u8; 64],
+) -> [u8; 64] {
+    let length = u8::try_from(service.len()).expect("the name of a service of at most 65 bytes");
+
+    let mut hash = Sha512::new();
+    hash.update(SECRETS_TAG);
+    hash.update(lease.encode());
+    hash.update([length]);
+    hash.update(service.as_bytes());
+    hash.update(suite.to_be_bytes());
+    hash.update(hpke_key);
+    hash.update(nonce);
+
+    hash.finalize().into()
+}
+
 /// `report_data` raportu komórki najmu `lease` bez wiązania z TLS: SHA-512([`NONCE_TAG`] ‖
 /// najem ‖ `nonce`).
 pub fn nonce_data(lease: &Lease, nonce: &[u8; 64]) -> [u8; 64] {
@@ -208,7 +239,7 @@ mod tests {
         let vectors: serde_json::Value =
             serde_json::from_str(include_str!("../tests/report-data.json")).unwrap();
         let vectors = vectors["vectors"].as_array().unwrap();
-        assert_eq!(vectors.len(), 6);
+        assert_eq!(vectors.len(), 9);
         for vector in vectors {
             let lease = Lease::parse(vector["lease_text"].as_str().unwrap()).unwrap();
             let nonce: [u8; 64] = hex(vector["nonce"].as_str().unwrap()).try_into().unwrap();
@@ -218,6 +249,15 @@ mod tests {
                 "tls" => tls_data(
                     &lease,
                     &hex(vector["spki"].as_str().unwrap()).try_into().unwrap(),
+                    &nonce,
+                ),
+                "secrets" => secrets_data(
+                    &lease,
+                    vector["service"].as_str().unwrap(),
+                    vector["suite"].as_u64().unwrap(),
+                    &hex(vector["hpke_key"].as_str().unwrap())
+                        .try_into()
+                        .unwrap(),
                     &nonce,
                 ),
                 kind => panic!("a vector of kind {kind}"),
@@ -256,6 +296,10 @@ mod tests {
         assert_ne!(
             tls_data(&one, &[7; 120], &nonce),
             tls_data(&other, &[7; 120], &nonce)
+        );
+        assert_ne!(
+            secrets_data(&one, "mania/echo", 1, &[7; 32], &nonce),
+            secrets_data(&other, "mania/echo", 1, &[7; 32], &nonce)
         );
     }
 }

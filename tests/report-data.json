@@ -1,8 +1,9 @@
 {
-  "rule": "FW-279",
+  "rule": "FW-279, FW-304",
   "lease": "u8 len(owner) || owner || u64be dseq || u32be gseq || u32be oseq || u8 len(provider) || provider",
   "nonce": "SHA-512(\"aura-cell/v1/nonce\" || lease || nonce)",
   "tls": "SHA-512(\"aura-cell/v1/tls\" || lease || SPKI || nonce)",
+  "secrets": "SHA-512(\"aura-cell/v1/secrets\" || lease || u8 len(service) || service || u64be suite || HPKE public key || nonce), the HPKE public key an X25519 key of 32 bytes",
   "vectors": [
     {
       "kind": "nonce",
@@ -89,6 +90,57 @@
       "spki": "3076301006072a8648ce3d020106052b81040022036200030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3",
       "nonce": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
       "report_data": "e7cef24bc301030d680850063148e698fe322f8324fb555bf21c8035a44e4a039d7d8df292b2d844d1f885ac92657d95469e09977da69efd69ac9561ca16c055"
+    },
+    {
+      "kind": "secrets",
+      "lease": {
+        "owner": "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr",
+        "dseq": "1",
+        "gseq": "1",
+        "oseq": "1",
+        "provider": "akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f"
+      },
+      "lease_text": "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/1/1/1/akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f",
+      "lease_bytes": "2c616b61736831717171737971637971357271777a71667067397363726777707567707a79736e776475616772000000000000000100000001000000012c616b617368316c6c6c306d6c386d6c74756c33616c6b376836303875683337726837616d30767a75616a3066",
+      "service": "mania/echo",
+      "suite": 1,
+      "hpke_key": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "nonce": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "report_data": "bc7f287b03a89c799fb540007b9fac02e3d55f3c3d0df465e62af5d18b7c97def5a06c1bb7f220959b9de9bff76ebdb7559dc291d72e7d113b3a718f3ac598e4"
+    },
+    {
+      "kind": "secrets",
+      "lease": {
+        "owner": "akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f",
+        "dseq": "18446744073709551615",
+        "gseq": "4294967295",
+        "oseq": "4294967295",
+        "provider": "akash1qqrsu9guyv4rzwplgex4gkmzd9c8wl593jfe4gdg47mtm3xt6tv7pelw7h7qxzs3rq0jvtf58dpyj5zhtejkcum6sxygl95a5j4m9wwqcl8dth8ratcl3lcxp52pkg3fxqmnu32v2ddxz6r0we7cfzujnxs20t44hnpu45wcmlnwma8mqgy3q9c7y5krxwjpfp84vhtydde8nqy8362eega2kxutl3kd6nd7960s7llq2rqnrgfas53d"
+      },
+      "lease_text": "akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f/18446744073709551615/4294967295/4294967295/akash1qqrsu9guyv4rzwplgex4gkmzd9c8wl593jfe4gdg47mtm3xt6tv7pelw7h7qxzs3rq0jvtf58dpyj5zhtejkcum6sxygl95a5j4m9wwqcl8dth8ratcl3lcxp52pkg3fxqmnu32v2ddxz6r0we7cfzujnxs20t44hnpu45wcmlnwma8mqgy3q9c7y5krxwjpfp84vhtydde8nqy8362eega2kxutl3kd6nd7960s7llq2rqnrgfas53d",
+      "lease_bytes": "2c616b617368316c6c6c306d6c386d6c74756c33616c6b376836303875683337726837616d30767a75616a3066fffffffffffffffffffffffffffffffffe616b617368317171727375396775797634727a77706c67657834676b6d7a64396338776c3539336a66653467646734376d746d3378743674763770656c7737683771787a73337271306a76746635386470796a357a6874656a6b63756d36737879676c393561356a346d39777771636c3864746838726174636c336c6378703532706b67336678716d6e75333276326464787a36723077653763667a756a6e78733230743434686e7075343577636d6c6e776d61386d716779337139633779356b7278776a706670383476687479646465386e71793833363265656761326b7875746c336b64366e643739363073376c6c713272716e7267666173353364",
+      "service": "mania/echo",
+      "suite": 1,
+      "hpke_key": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "nonce": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "report_data": "72034e706216306f5d642d4acb355f6f673fda767a57b959d65e98e5f54b0aa4a0de688f4ddfee107003a78cf50cd30c6f2b487252412f3548ca5c3583d90a6a"
+    },
+    {
+      "kind": "secrets",
+      "lease": {
+        "owner": "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr",
+        "dseq": "1",
+        "gseq": "1",
+        "oseq": "1",
+        "provider": "akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f"
+      },
+      "lease_text": "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/1/1/1/akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f",
+      "lease_bytes": "2c616b61736831717171737971637971357271777a71667067397363726777707567707a79736e776475616772000000000000000100000001000000012c616b617368316c6c6c306d6c386d6c74756c33616c6b376836303875683337726837616d30767a75616a3066",
+      "service": "acme/billing-api",
+      "suite": 1,
+      "hpke_key": "0000000000000000000000000000000000000000000000000000000000000000",
+      "nonce": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "report_data": "1317d31f5074db1cc7b2cfb7acd23754d4c27c4107060599e487ffca4a6ca5ffda86d4cdd454a7640eeece87e2bb9737ae5fc4b23c07eaff991826af3aae8c9d"
     }
   ],
   "rejected": [
