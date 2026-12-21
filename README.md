@@ -209,6 +209,10 @@ strażnik tego najmu ma klucz stanu. W przerwie dziecka i przed dostawą klucza 
 NotReady i brama nie kieruje do niej ruchu, a sonda startu nie zabija komórki, która czeka na
 nadawcę.
 
+`Ready` znaczy „strażnik odpowiada”, a nie „usługa obsługuje”. Strażnik w stanie `starting`
+i `refusing` też jest gotowy: na każde wywołanie odpowiada nazwaną odmową, a NotReady ukryłoby ją
+za brakiem endpointów. To, czy usługa obsługuje, mówi stan strażnika w `/info` i w `x`.
+
 ## Obraz
 
 Obraz aura-cell każdy buduje sam z tego repozytorium do tego samego skrótu (FW-278). Repozytorium
