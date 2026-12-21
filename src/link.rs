@@ -3,7 +3,8 @@
 //! w połowie, nie zostawia ułamka ramki).
 //!
 //! `serve` otwiera pakiet sekretów sam (FW-183: klucze HPKE i pakiet są poza strażnikiem)
-//! i podaje strażnikowi tylko klucz stanu z warunkami pakietu ([`Deliver`]). Strażnik odpowiada
+//! i podaje strażnikowi tylko klucz stanu z warunkami pakietu i odbiorcą, dla którego go otworzył
+//! ([`Deliver`]); strażnik porównuje odbiorcę z własną konfiguracją (M1 przeglądu kodu S4). Strażnik odpowiada
 //! na każdą dostawę ([`Answer`] z tym samym id) i sam, bez pytania, wypycha swój stan i dane,
 //! z których `serve` składa raport i odbiorcę pakietu ([`Ready`]): nazwa usługi, skrót
 //! konfiguracji, najem, klucz nadawcy i epoka. Powodu stanu łącze nie niesie: zostaje
@@ -15,7 +16,7 @@
 //!
 //! | rodzaj | kierunek | treść |
 //! |---|---|---|
-//! | 1 `Deliver` | `serve` → strażnik | id (16 B) ‖ klucz stanu (32 B) ‖ u64 czas podpisu ‖ u64 najmniejsza wysokość ‖ klucz HPKE (32 B) |
+//! | 1 `Deliver` | `serve` → strażnik | id (16 B) ‖ klucz stanu (32 B) ‖ u64 epoka ‖ u64 czas podpisu ‖ u64 najmniejsza wysokość ‖ skrót (32 B) ‖ nadawca (32 B) ‖ klucz HPKE (32 B) ‖ u8 długość ‖ usługa ‖ u16 długość ‖ najem |
 //! | 2 `Answer` | strażnik → `serve` | id (16 B) ‖ u8 wynik ‖ dowód trzymania (32 B) albo u8 kod ‖ u16 długość ‖ tekst odmowy |
 //! | 3 `Ready` | strażnik → `serve` | u8 stan ‖ u8 długość ‖ usługa ‖ skrót (32 B) ‖ u16 długość ‖ najem ‖ nadawca (32 B) ‖ u64 epoka |
 
@@ -59,19 +60,30 @@ impl FrameId {
     }
 }
 
-/// Klucz stanu z otwartego pakietu dla strażnika. `Debug` nie pokazuje klucza.
+/// Klucz stanu z otwartego pakietu dla strażnika, warunki pakietu i odbiorca, dla którego
+/// `serve` go otworzył. `Debug` nie pokazuje klucza.
 #[derive(PartialEq, Eq)]
 pub struct Deliver {
     /// Id dostawy, które wraca w odpowiedzi.
     pub id: FrameId,
     /// Klucz stanu, na stercie, czyszczony przy zwolnieniu.
     pub key: Box<Zeroizing<[u8; 32]>>,
+    /// Epoka klucza pakietów odbiorcy.
+    pub epoch: u64,
     /// Czas podpisu pakietu, sekundy Unix.
     pub issued_at: u64,
     /// Najmniejsza wysokość aury z pakietu.
     pub min_height: u64,
+    /// Skrót jawnej konfiguracji strażnika odbiorcy.
+    pub config_hash: [u8; 32],
+    /// Klucz nadawcy, którego podpis odbiorca przyjął (Ed25519).
+    pub sender: [u8; 32],
     /// Klucz HPKE komórki, którym `serve` otworzył pakiet.
     pub hpke: [u8; 32],
+    /// Pełna nazwa usługi odbiorcy, najwyżej [`MAX_SERVICE`] bajtów.
+    pub service: String,
+    /// Najem odbiorcy.
+    pub lease: Lease,
 }
 
 impl std::fmt::Debug for Deliver {
@@ -79,8 +91,11 @@ impl std::fmt::Debug for Deliver {
         formatter
             .debug_struct("Deliver")
             .field("id", &self.id)
+            .field("epoch", &self.epoch)
             .field("issued_at", &self.issued_at)
             .field("min_height", &self.min_height)
+            .field("service", &self.service)
+            .field("lease", &self.lease)
             .finish_non_exhaustive()
     }
 }
@@ -114,6 +129,8 @@ pub enum RefusalCode {
     IssuedLater,
     /// Strażnik ma już klucz i nie obsługuje.
     KeyHeld,
+    /// Pakiet otwarty dla innego odbiorcy niż ten strażnik; tekst nazywa pole.
+    NotForThisGuard,
 }
 
 impl RefusalCode {
@@ -122,6 +139,7 @@ impl RefusalCode {
         match self {
             Self::IssuedLater => "issued_later",
             Self::KeyHeld => "key_held",
+            Self::NotForThisGuard => "not_for_this_guard",
         }
     }
 
@@ -129,6 +147,7 @@ impl RefusalCode {
         match self {
             Self::IssuedLater => 1,
             Self::KeyHeld => 2,
+            Self::NotForThisGuard => 3,
         }
     }
 
@@ -136,6 +155,7 @@ impl RefusalCode {
         match byte {
             1 => Some(Self::IssuedLater),
             2 => Some(Self::KeyHeld),
+            3 => Some(Self::NotForThisGuard),
             _ => None,
         }
     }
@@ -247,14 +267,40 @@ pub enum LinkError {
 /// Bajty ramki do strażnika; bufor z kluczem stanu jest czyszczony przy zwolnieniu.
 pub fn encode_to_guard(frame: &ToGuard) -> Zeroizing<Vec<u8>> {
     let ToGuard::Deliver(deliver) = frame;
-    let mut out = Zeroizing::new(Vec::with_capacity(2 + 16 + 32 + 8 + 8 + 32));
+    assert!(
+        deliver.service.len() <= MAX_SERVICE,
+        "the name of a service has at most {MAX_SERVICE} bytes"
+    );
+    // Pojemność z góry: bufor z kluczem nie rośnie, więc nie zostawia kopii przy realokacji.
+    let mut out = Zeroizing::new(Vec::with_capacity(MAX_FRAME));
     out.extend_from_slice(&[VERSION, DELIVER]);
     out.extend_from_slice(&deliver.id.0);
     out.extend_from_slice(deliver.key.as_slice());
+    out.extend_from_slice(&deliver.epoch.to_be_bytes());
     out.extend_from_slice(&deliver.issued_at.to_be_bytes());
     out.extend_from_slice(&deliver.min_height.to_be_bytes());
+    out.extend_from_slice(&deliver.config_hash);
+    out.extend_from_slice(&deliver.sender);
     out.extend_from_slice(&deliver.hpke);
+    put_service(&mut out, &deliver.service);
+    put_lease(&mut out, &deliver.lease);
+    assert!(out.len() <= MAX_FRAME, "a frame fits in MAX_FRAME");
     out
+}
+
+fn put_service(out: &mut Vec<u8>, service: &str) {
+    out.push(u8::try_from(service.len()).expect("at most MAX_SERVICE"));
+    out.extend_from_slice(service.as_bytes());
+}
+
+fn put_lease(out: &mut Vec<u8>, lease: &Lease) {
+    let lease = lease.to_string();
+    out.extend_from_slice(
+        &u16::try_from(lease.len())
+            .expect("a lease is shorter than 64 KiB")
+            .to_be_bytes(),
+    );
+    out.extend_from_slice(lease.as_bytes());
 }
 
 /// Bajty ramki do `serve`. Tekst odmowy dłuższy niż [`MAX_TEXT`] jest ucinany na granicy znaku.
@@ -291,17 +337,10 @@ pub fn encode_to_serve(frame: &ToServe) -> Vec<u8> {
                 ready.service.len() <= MAX_SERVICE,
                 "the name of a service has at most {MAX_SERVICE} bytes"
             );
-            let lease = ready.lease.to_string();
             out.extend_from_slice(&[VERSION, READY, ready.stage.byte()]);
-            out.push(u8::try_from(ready.service.len()).expect("at most MAX_SERVICE"));
-            out.extend_from_slice(ready.service.as_bytes());
+            put_service(&mut out, &ready.service);
             out.extend_from_slice(&ready.config_hash);
-            out.extend_from_slice(
-                &u16::try_from(lease.len())
-                    .expect("a lease is shorter than 64 KiB")
-                    .to_be_bytes(),
-            );
-            out.extend_from_slice(lease.as_bytes());
+            put_lease(&mut out, &ready.lease);
             out.extend_from_slice(&ready.sender);
             out.extend_from_slice(&ready.epoch.to_be_bytes());
         }
@@ -321,9 +360,14 @@ pub fn decode_to_guard(bytes: &[u8]) -> Result<ToGuard, LinkError> {
             let deliver = Deliver {
                 id,
                 key,
+                epoch: reader.u64()?,
                 issued_at: reader.u64()?,
                 min_height: reader.u64()?,
+                config_hash: reader.array()?,
+                sender: reader.array()?,
                 hpke: reader.array()?,
+                service: reader.service()?,
+                lease: reader.lease()?,
             };
             reader.end()?;
             Ok(ToGuard::Deliver(deliver))
@@ -362,15 +406,9 @@ pub fn decode_to_serve(bytes: &[u8]) -> Result<ToServe, LinkError> {
         READY => {
             let stage =
                 GuardStage::of(reader.u8()?).ok_or(LinkError::Malformed("an unknown stage"))?;
-            let length = usize::from(reader.u8()?);
-            if length == 0 || length > MAX_SERVICE {
-                return Err(LinkError::Malformed("a service name of 1 to 65 bytes"));
-            }
-            let service = reader.text(length)?;
+            let service = reader.service()?;
             let config_hash = reader.array()?;
-            let length = usize::from(reader.u16()?);
-            let lease = Lease::parse(&reader.text(length)?)
-                .map_err(|_| LinkError::Malformed("a lease not in its one form"))?;
+            let lease = reader.lease()?;
             ToServe::Ready(Ready {
                 stage,
                 service,
@@ -444,6 +482,22 @@ impl<'a> Reader<'a> {
             .map_err(|_| LinkError::Malformed("a text not in UTF-8"))
     }
 
+    /// Nazwa usługi: u8 długość od 1 do [`MAX_SERVICE`] ‖ UTF-8.
+    fn service(&mut self) -> Result<String, LinkError> {
+        let length = usize::from(self.u8()?);
+        if length == 0 || length > MAX_SERVICE {
+            return Err(LinkError::Malformed("a service name of 1 to 65 bytes"));
+        }
+        self.text(length)
+    }
+
+    /// Najem: u16 długość ‖ jedyna forma najmu.
+    fn lease(&mut self) -> Result<Lease, LinkError> {
+        let length = usize::from(self.u16()?);
+        Lease::parse(&self.text(length)?)
+            .map_err(|_| LinkError::Malformed("a lease not in its one form"))
+    }
+
     fn end(&self) -> Result<(), LinkError> {
         if self.rest.is_empty() {
             Ok(())
@@ -463,9 +517,14 @@ mod tests {
         ToGuard::Deliver(Deliver {
             id: FrameId([1; 16]),
             key: Box::new(Zeroizing::new([0x5e; 32])),
+            epoch: 7,
             issued_at: 1_766_300_000,
             min_height: 42,
+            config_hash: [4; 32],
+            sender: [9; 32],
             hpke: [0x4b; 32],
+            service: "mania/echo".to_owned(),
+            lease: Lease::parse(LEASE).unwrap(),
         })
     }
 
@@ -488,9 +547,16 @@ mod tests {
         let mut want = vec![1, 1];
         want.extend_from_slice(&[1; 16]);
         want.extend_from_slice(&[0x5e; 32]);
+        want.extend_from_slice(&7_u64.to_be_bytes());
         want.extend_from_slice(&1_766_300_000_u64.to_be_bytes());
         want.extend_from_slice(&42_u64.to_be_bytes());
+        want.extend_from_slice(&[4; 32]);
+        want.extend_from_slice(&[9; 32]);
         want.extend_from_slice(&[0x4b; 32]);
+        want.push(10);
+        want.extend_from_slice(b"mania/echo");
+        want.extend_from_slice(&u16::try_from(LEASE.len()).unwrap().to_be_bytes());
+        want.extend_from_slice(LEASE.as_bytes());
         assert_eq!(*bytes, want);
         let decoded = decode_to_guard(&bytes).unwrap();
         assert_eq!(decoded, deliver());
@@ -557,6 +623,10 @@ mod tests {
         let service = format!("{}/{}", "a".repeat(32), "a".repeat(32));
         let frame = encode_to_serve(&ToServe::Ready(Ready { service, ..ready() }));
         let largest_lease = 255 + 1 + 20 + 1 + 10 + 1 + 10 + 1 + 255;
+        assert!(frame.len() - LEASE.len() + largest_lease <= MAX_FRAME);
+        let ToGuard::Deliver(deliver) = deliver();
+        let service = format!("{}/{}", "a".repeat(32), "a".repeat(32));
+        let frame = encode_to_guard(&ToGuard::Deliver(Deliver { service, ..deliver }));
         assert!(frame.len() - LEASE.len() + largest_lease <= MAX_FRAME);
         let refused = ToServe::Answer(Answer {
             id: FrameId([2; 16]),
