@@ -197,9 +197,10 @@ nadzorca.
   porcie zamiast komórki albo obok niej w drugiej rodzinie adresów (`[::]:8790`
   z `IPV6_V6ONLY`);
 - oba gniazda trzyma PID 1 (`/proc/1/fd`);
-- są oboje dzieci: dziecko PID 1 z argumentami dokładnie `aura-cell serve` albo `aura-cell guard`,
-  z tym samym plikiem programu co PID 1 (`/proc/<pid>/exe`) i z gniazdem swojego portu wśród
-  swoich deskryptorów. Sama sonda to też aura-cell, ale nie dziecko PID 1;
+- są oboje dzieci: dziecko PID 1 z argumentami dokładnie `<program PID 1> serve` albo
+  `<program PID 1> guard`. Dzieci nie dają się zrzucić, więc ich `exe` i `fd` czyta tylko proces
+  z `CAP_SYS_PTRACE`, a kontener komórki nie ma żadnej capability: sonda czyta u dzieci tylko
+  `stat` i `cmdline`. Sama sonda to też aura-cell, ale nie dziecko PID 1;
 - `serve` przechodzi pełne uzgodnienie TLS i odpowiada `200` na `GET /healthz`, każdy krok
   w 400 ms. Kolejka gniazda nadzorcy przyjmuje TCP także w przerwie, więc samo połączenie niczego
   nie dowodzi.

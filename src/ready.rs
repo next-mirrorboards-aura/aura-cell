@@ -12,8 +12,8 @@
 //!
 //! Gniazda trzyma nadzorca ([`crate::supervisor`], [`held`]) także w przerwie między dziećmi,
 //! a ich kolejka przyjmuje wtedy połączenia TCP. Gotowa jest więc tylko komórka, w której oboje
-//! dzieci (`aura-cell serve` i `aura-cell guard`) są dziećmi nadzorcy i trzymają swój port
-//! ([`child`]; sama sonda to też aura-cell, ale nie dziecko nadzorcy), a `serve` odpowiada `200`
+//! dzieci (`aura-cell serve` i `aura-cell guard`) są dziećmi nadzorcy ([`child`]; sama sonda to
+//! też aura-cell, ale nie dziecko nadzorcy), a `serve` odpowiada `200`
 //! na `GET /healthz` po pełnym uzgodnieniu TLS ([`answers`]).
 
 use std::collections::BTreeSet;
@@ -88,8 +88,8 @@ pub fn started(proc: &Path, port: u16, guard_port: u16, supervisor: u32) -> Resu
     let guarding = ours(proc, guard_port)?;
     held(proc, supervisor, port, &serving)?;
     held(proc, supervisor, guard_port, &guarding)?;
-    child(proc, supervisor, "serve", &serving)?;
-    child(proc, supervisor, "guard", &guarding)?;
+    child(proc, supervisor, "serve")?;
+    child(proc, supervisor, "guard")?;
     answers(port, HEALTHZ, HEALTHZ_TIMEOUT)
 }
 
@@ -109,17 +109,19 @@ pub fn held(
 }
 
 /// Sprawdza, czy wśród procesów `proc` jest dziecko `role`: dziecko `supervisor` z argumentami
-/// dokładnie `[program, role]`, z tym samym plikiem programu co nadzorca i z jednym z gniazd
-/// `listening` (i-węzłów nasłuchujących na jego porcie) wśród swoich deskryptorów.
-pub fn child(
-    proc: &Path,
-    supervisor: u32,
-    role: &'static str,
-    listening: &BTreeSet<String>,
-) -> Result<(), ReadyError> {
+/// dokładnie `[program, role]`, gdzie `program` to plik programu nadzorcy (nadzorca uruchamia
+/// dzieci z `current_exe`).
+///
+/// Dzieci nie dają się zrzucić (`NotDumpable`), więc ich `exe` i `fd` czyta tylko proces
+/// z `CAP_SYS_PTRACE`, a kontener komórki nie ma żadnej capability: sonda czyta u dziecka tylko
+/// `stat` i `cmdline`, a gniazda sprawdza u nadzorcy ([`held`]). To wystarcza: dzieckiem PID 1
+/// w przestrzeni procesów kontenera jest tylko to, co uruchomił nadzorca, a `serve` dowodzi
+/// swojego portu odpowiedzią po TLS ([`answers`]).
+pub fn child(proc: &Path, supervisor: u32, role: &'static str) -> Result<(), ReadyError> {
     let none = || ReadyError::NoChild { role, supervisor };
     let program =
         std::fs::read_link(proc.join(supervisor.to_string()).join("exe")).map_err(|_| none())?;
+    let program = program.as_os_str().as_encoded_bytes();
 
     let processes = std::fs::read_dir(proc).map_err(|source| ReadyError::Read {
         path: proc.to_owned(),
@@ -145,11 +147,8 @@ pub fn child(
             .collect();
         if parent(&stat) == Some(supervisor)
             && arguments.len() == 2
+            && arguments[0] == program
             && arguments[1] == role.as_bytes()
-            && std::fs::read_link(process.path().join("exe")).is_ok_and(|exe| exe == program)
-            && descriptors(&process.path())
-                .iter()
-                .any(|inode| listening.contains(inode))
         {
             return Ok(());
         }
@@ -553,14 +552,27 @@ mod tests {
         fs::write(dir.join("cmdline"), cmdline).unwrap();
     }
 
+    /// Proces jak dziecko bez możliwości zrzutu: tylko `stat` i `cmdline`.
+    fn unreadable(proc: &Path, pid: &str, name: &str, parent: u32, arguments: &[&str]) {
+        let dir = proc.join(pid);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("stat"),
+            format!("{pid} ({name}) S {parent} {pid} {pid} 0 -1 4194560 0 0\n"),
+        )
+        .unwrap();
+        let mut cmdline = arguments.join("\0");
+        cmdline.push('\0');
+        fs::write(dir.join("cmdline"), cmdline).unwrap();
+    }
+
     fn no_child(outcome: Result<(), ReadyError>, want: &str) -> bool {
         matches!(outcome, Err(ReadyError::NoChild { role, supervisor: 1 }) if role == want)
     }
 
     #[test]
-    fn a_child_is_the_child_of_the_supervisor_in_its_role_on_its_port() {
+    fn a_child_is_the_child_of_the_supervisor_in_its_role() {
         let proc = proc(&[], None, &[]);
-        let listening = BTreeSet::from(["4242".to_owned(), "4243".to_owned()]);
         process(proc.path(), "1", "aura-cell", 0, &["/usr/bin/aura-cell"]);
         process(
             proc.path(),
@@ -570,10 +582,7 @@ mod tests {
             &["/usr/bin/aura-cell", "ready"],
         );
         // Nadzorca i sonda to też aura-cell, ale żaden nie jest dzieckiem.
-        assert!(no_child(
-            child(proc.path(), 1, "serve", &listening),
-            "serve"
-        ));
+        assert!(no_child(child(proc.path(), 1, "serve"), "serve"));
 
         // `serve` pod innym rodzicem, z dodatkowym argumentem albo innym słowem się nie liczy.
         process(
@@ -604,75 +613,45 @@ mod tests {
             2,
             &["serve", "/usr/bin/aura-cell"],
         );
-        assert!(no_child(
-            child(proc.path(), 1, "serve", &listening),
-            "serve"
-        ));
+        assert!(no_child(child(proc.path(), 1, "serve"), "serve"));
 
-        // `serve` innego programu albo bez nasłuchującego gniazda swojego portu się nie liczy.
-        let serve = ["/usr/bin/aura-cell", "serve"];
-        program(
+        // `serve` innego programu się nie liczy.
+        process(
             proc.path(),
             "46",
             "aura-cell",
             1,
-            &serve,
-            "/tmp/aura-cell",
-            "socket:[4242]",
+            &["/tmp/aura-cell", "serve"],
         );
-        program(
-            proc.path(),
-            "47",
-            "aura-cell",
-            1,
-            &serve,
-            "/usr/bin/aura-cell",
-            "socket:[4244]",
-        );
-        program(
-            proc.path(),
-            "48",
-            "aura-cell",
-            1,
-            &serve,
-            "/usr/bin/aura-cell",
-            "/dev/null",
-        );
-        assert!(no_child(
-            child(proc.path(), 1, "serve", &listening),
-            "serve"
-        ));
+        assert!(no_child(child(proc.path(), 1, "serve"), "serve"));
 
-        program(
+        // Dziecko, którego `exe` i `fd` są nieczytelne (`NotDumpable`, sonda bez
+        // `CAP_SYS_PTRACE`), jest dzieckiem: sonda ich nie czyta.
+        unreadable(
             proc.path(),
             "45",
             "aura-cell",
             1,
-            &serve,
-            "/usr/bin/aura-cell",
-            "socket:[4243]",
+            &["/usr/bin/aura-cell", "serve"],
         );
-        child(proc.path(), 1, "serve", &listening).unwrap();
+        child(proc.path(), 1, "serve").unwrap();
         assert!(matches!(
-            child(proc.path(), 2, "serve", &listening),
+            child(proc.path(), 2, "serve"),
             Err(ReadyError::NoChild {
                 role: "serve",
                 supervisor: 2
             })
         ));
         // `serve` nie jest strażnikiem.
-        assert!(no_child(
-            child(proc.path(), 1, "guard", &listening),
-            "guard"
-        ));
-        process(
+        assert!(no_child(child(proc.path(), 1, "guard"), "guard"));
+        unreadable(
             proc.path(),
             "49",
             "aura-cell",
             1,
             &["/usr/bin/aura-cell", "guard"],
         );
-        child(proc.path(), 1, "guard", &listening).unwrap();
+        child(proc.path(), 1, "guard").unwrap();
     }
 
     /// Komórka jest gotowa dopiero, gdy nadzorca trzyma oba porty, a oboje dzieci żyją; sonda
@@ -687,10 +666,14 @@ mod tests {
             let proc = proc(&tcp, None, &[]);
             for (pid, parent, arguments, held) in processes {
                 let dir = proc.path().join(pid);
-                fs::create_dir_all(dir.join("fd")).unwrap();
-                symlink("/usr/bin/aura-cell", dir.join("exe")).unwrap();
-                for (n, target) in held.iter().enumerate() {
-                    symlink(target, dir.join("fd").join(n.to_string())).unwrap();
+                fs::create_dir_all(&dir).unwrap();
+                // Dzieci nie dają się zrzucić: ich `exe` i `fd` są nieczytelne.
+                if *parent == 0 {
+                    fs::create_dir_all(dir.join("fd")).unwrap();
+                    symlink("/usr/bin/aura-cell", dir.join("exe")).unwrap();
+                    for (n, target) in held.iter().enumerate() {
+                        symlink(target, dir.join("fd").join(n.to_string())).unwrap();
+                    }
                 }
                 fs::write(
                     dir.join("stat"),
@@ -720,25 +703,14 @@ mod tests {
             &["socket:[5353]"][..],
         );
 
-        // Port strażnika u dziecka, ale nie u nadzorcy: dziecko z portem padnie i port zniknie.
+        // Port strażnika nie u nadzorcy: dziecko z portem padnie i port zniknie.
         let lone = ("1", 0, &["/usr/bin/aura-cell"][..], &["socket:[4242]"][..]);
         assert!(matches!(
             ready(&[lone, serve, guard]),
-            Err(ReadyError::NotHeld {
-                supervisor: 1,
-                port: 791
-            })
+            Err(ReadyError::Nothing(791) | ReadyError::NotOurs(791))
         ));
         assert!(no_child(ready(&[supervisor, guard]), "serve"));
         assert!(no_child(ready(&[supervisor, serve]), "guard"));
-        // Strażnik na porcie `serve` nie jest strażnikiem.
-        let astray = (
-            "3",
-            1,
-            &["/usr/bin/aura-cell", "guard"][..],
-            &["socket:[4242]"][..],
-        );
-        assert!(no_child(ready(&[supervisor, serve, astray]), "guard"));
         // Wszystko na miejscu: dalej idzie już pytanie portu, a tu nikt nie odpowiada.
         assert!(matches!(
             ready(&[supervisor, serve, guard]),

@@ -1468,6 +1468,7 @@ mod supervised {
     fn field<T: std::str::FromStr>(line: &str, name: &str) -> Option<T> {
         line.split_whitespace()
             .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))?
+            .trim_matches('"')
             .parse()
             .ok()
     }
