@@ -9,12 +9,14 @@
 //!
 //! - `AURA_CELL_LEASE`: najem komórki (`owner/dseq/gseq/oseq/provider`, [`Lease::parse`]),
 //!   wymagany: komórka bez najmu albo ze złym się nie uruchamia;
-//! - `AURA_CELL_PORT`: port komórki, domyślnie [`crate::PORT`]; operator go nie ustawia, ustawiają
-//!   go testy, które uruchamiają nadzorcę obok siebie. `0` to port od systemu: nadzorca zgłasza
+//! - `AURA_CELL_PORT`: port komórki, domyślnie [`crate::PORT`]; czyta go tylko build bez
+//!   optymalizacji (`debug_assertions`), czyli testy, które uruchamiają nadzorcę obok siebie.
+//!   Mierzony obraz (`image/`, `--release`) zawsze słucha na [`crate::PORT`]: operator ani provider
+//!   nie przesunie portu, który potem zająłby najemca (M3 przeglądu planu K17 S5). `0` to port od systemu: nadzorca zgłasza
 //!   związany port w wierszu `holding the port` i podaje go częściom roboczym, a sonda odmawia,
 //!   bo musi znać port ([`crate::ready::ReadyError::SystemPort`]);
 //! - `AURA_CELL_GUARD_PORT`: port strażnika, domyślnie [`crate::GUARD_PORT`]; tak samo tylko
-//!   w testach, `0` to port od systemu.
+//!   w buildzie testów, `0` to port od systemu.
 //!
 //! Dzieci nadzorcy dostają środowisko jawną listą ([`serve_environment`], [`guard_environment`]):
 //! `serve` same `AURA_CELL_*`, strażnik swoje koperty i najem.
@@ -67,6 +69,18 @@ pub fn guard_port(lookup: impl Fn(&str) -> Option<String>) -> Result<u16, Config
     port_of(&lookup, "AURA_CELL_GUARD_PORT", crate::GUARD_PORT)
 }
 
+/// Port ze zmiennej `variable` w buildzie testów; w buildzie wydania zawsze `default`.
+#[cfg(not(debug_assertions))]
+fn port_of(
+    _lookup: &impl Fn(&str) -> Option<String>,
+    _variable: &'static str,
+    default: u16,
+) -> Result<u16, ConfigError> {
+    Ok(default)
+}
+
+/// Port ze zmiennej `variable` w buildzie testów; w buildzie wydania zawsze `default`.
+#[cfg(debug_assertions)]
 fn port_of(
     lookup: &impl Fn(&str) -> Option<String>,
     variable: &'static str,
@@ -184,8 +198,19 @@ mod tests {
         })
     }
 
-    /// Port jest liczbą od 1 bez zer wiodących albo `0` (od systemu); bez zmiennej to port
-    /// komórki albo strażnika, każdy ze swojej zmiennej.
+    /// W buildzie wydania (mierzony obraz) porty są zawsze portami komórki i strażnika, cokolwiek
+    /// mówi środowisko.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn a_release_build_listens_on_its_own_ports() {
+        let set = |name: &str| (name.starts_with("AURA_CELL_")).then(|| "8080".to_owned());
+        assert_eq!(port(set), Ok(crate::PORT));
+        assert_eq!(guard_port(set), Ok(crate::GUARD_PORT));
+    }
+
+    /// W buildzie testów port jest liczbą od 1 bez zer wiodących albo `0` (od systemu); bez
+    /// zmiennej to port komórki albo strażnika, każdy ze swojej zmiennej.
+    #[cfg(debug_assertions)]
     #[test]
     fn the_port_is_the_port_of_the_cell_or_a_number() {
         type Read = fn(&dyn Fn(&str) -> Option<String>) -> Result<u16, ConfigError>;

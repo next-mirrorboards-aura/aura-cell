@@ -63,5 +63,7 @@ missing_debug_implementations = "warn"
 all = { level = "warn", priority = -1 }
 
 # Obraz bierze binarkę release: bez symboli i ścieżek budującego.
+# Bez debug-assertions: tylko build testów czyta AURA_CELL_PORT i AURA_CELL_GUARD_PORT
+# (src/config.rs), a obraz zawsze słucha na swoich portach.
 [profile.release]
 strip = true

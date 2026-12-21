@@ -182,8 +182,9 @@ klient i tak przypina klucz z raportu do swojego nonce. Gdy pada sam nadzorca, k
 restartuje kubelet i okno zostaje jak bez nadzorcy, ale nadzorca nie przyjmuje żadnego wejścia
 z sieci.
 
-`AURA_CELL_PORT` i `AURA_CELL_GUARD_PORT` zmieniają porty; operator ich nie ustawia, ustawiają je
-testy. `0` to port od systemu, zgłoszony w wierszu `holding the ports` (pola `port`
+`AURA_CELL_PORT` i `AURA_CELL_GUARD_PORT` zmieniają porty tylko w buildzie testów
+(`debug_assertions`): mierzony obraz (`--release`) zawsze słucha na 8790 i 791, więc ani operator,
+ani provider nie przesunie portu strażnika, który potem zająłby najemca. `0` to port od systemu, zgłoszony w wierszu `holding the ports` (pola `port`
 i `guard_port`): nadzorca wiąże go od razu i podaje dzieciom, więc test nadzorcy nie trzyma
 numeru portu, którego nikt nie związał. `serve` i sonda `ready` przy `0` odmawiają: port zna tylko
 nadzorca.
