@@ -35,6 +35,8 @@ const LISTEN: &str = "0A";
 /// Odpowiedź sondy, gdy komórka nie jest gotowa.
 #[derive(Debug, Error)]
 pub enum ReadyError {
+    #[error("the port is 0 (from the system): the probe needs the port the cell holds")]
+    SystemPort,
     #[error("nothing listens on the port {0}")]
     Nothing(u16),
     #[error("the port {0} listens in a process outside the cell")]
@@ -51,7 +53,12 @@ pub enum ReadyError {
 
 /// Sprawdza całą komórkę: port tylko w procesach `proc` ([`ours`]), część robocza nadzorcy
 /// `supervisor` ([`worker`]) i jej odpowiedź na porcie ([`healthz`]).
+/// Port 0 (od systemu, [`crate::config::port`]) to [`ReadyError::SystemPort`]: sonda nie wie,
+/// który port komórka trzyma.
 pub fn ready(proc: &Path, port: u16, supervisor: u32) -> Result<(), ReadyError> {
+    if port == 0 {
+        return Err(ReadyError::SystemPort);
+    }
     let listening = ours(proc, port)?;
     worker(proc, supervisor, &listening)?;
     healthz(port, HEALTHZ_TIMEOUT)
@@ -394,6 +401,16 @@ mod tests {
             &[("1", &["socket:[4242]"]), ("2", &["socket:[77]"])],
         );
         ours(proc.path(), 8790).unwrap();
+    }
+
+    /// Port 0 to port od systemu: sonda odmawia, zanim cokolwiek przeczyta.
+    #[test]
+    fn the_probe_refuses_the_port_of_the_system() {
+        let proc = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            ready(proc.path(), 0, 1),
+            Err(ReadyError::SystemPort)
+        ));
     }
 
     #[test]

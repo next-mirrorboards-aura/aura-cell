@@ -61,7 +61,8 @@ fn supervise() -> Outcome {
     config::source(|name| std::env::var(name).ok())?;
     let program = std::env::current_exe()?;
     let socket = server::bind(port)?;
-    tracing::info!(port, "holding the port");
+    // Przy porcie 0 związany port dał system: ten trafia do dziennika i do części roboczych.
+    tracing::info!(port = server::bound_port(&socket)?, "holding the port");
     let runtime = runtime()?;
 
     runtime.block_on(aura_cell::supervisor::supervise(socket.into(), program))?;
@@ -72,6 +73,10 @@ fn supervise() -> Outcome {
 /// Część robocza: raporty na gnieździe od nadzorcy (stdin).
 fn serve() -> Outcome {
     let port = port()?;
+    // Port od systemu zna tylko nadzorca: część robocza dostaje od niego port związany.
+    if port == 0 {
+        return Err("AURA_CELL_PORT is 0: a worker gets the bound port from its supervisor".into());
+    }
     let lease = config::lease(|name| std::env::var(name).ok())?;
 
     // Część robocza pada pierwsza przy braku pamięci: nadzorca, który trzyma port, zostaje.

@@ -10,7 +10,9 @@
 //! - `AURA_CELL_LEASE`: najem komórki (`owner/dseq/gseq/oseq/provider`, [`Lease::parse`]),
 //!   wymagany: komórka bez najmu albo ze złym się nie uruchamia;
 //! - `AURA_CELL_PORT`: port komórki, domyślnie [`crate::PORT`]; operator go nie ustawia, ustawiają
-//!   go testy, które uruchamiają nadzorcę obok siebie.
+//!   go testy, które uruchamiają nadzorcę obok siebie. `0` to port od systemu: nadzorca zgłasza
+//!   związany port w wierszu `holding the port` i podaje go częściom roboczym, a sonda odmawia,
+//!   bo musi znać port ([`crate::ready::ReadyError::SystemPort`]).
 
 use thiserror::Error;
 
@@ -39,18 +41,19 @@ pub enum ConfigError {
     NoLease,
     #[error("AURA_CELL_LEASE: {0}")]
     Lease(#[from] LeaseError),
-    #[error("AURA_CELL_PORT is {0:?}; it is a port from 1 to 65535 in decimal or unset")]
+    #[error("AURA_CELL_PORT is {0:?}; it is a port from 1 to 65535 in decimal, 0 or unset")]
     Port(String),
 }
 
-/// Czyta port komórki przez `lookup`.
+/// Czyta port komórki przez `lookup`; `0` to port od systemu.
 pub fn port(lookup: impl Fn(&str) -> Option<String>) -> Result<u16, ConfigError> {
     let Some(text) = lookup("AURA_CELL_PORT") else {
         return Ok(crate::PORT);
     };
 
     match text.parse::<u16>() {
-        // Bez zera wiodącego i znaku: to odrzuca też port 0.
+        Ok(0) if text == "0" => Ok(0),
+        // Bez zera wiodącego i znaku.
         Ok(port) if !text.starts_with(['0', '+']) => Ok(port),
         _ => Err(ConfigError::Port(text)),
     }
@@ -99,7 +102,8 @@ mod tests {
         })
     }
 
-    /// Port jest liczbą od 1 bez zer wiodących; bez zmiennej to port komórki.
+    /// Port jest liczbą od 1 bez zer wiodących albo `0` (od systemu); bez zmiennej to port
+    /// komórki.
     #[test]
     fn the_port_is_the_port_of_the_cell_or_a_number() {
         let lookup = |value: Option<&'static str>| {
@@ -110,10 +114,11 @@ mod tests {
             }
         };
         assert_eq!(port(lookup(None)), Ok(crate::PORT));
+        assert_eq!(port(lookup(Some("0"))), Ok(0));
         assert_eq!(port(lookup(Some("1"))), Ok(1));
         assert_eq!(port(lookup(Some("65535"))), Ok(65535));
         for bad in [
-            "", "0", "08790", "+8790", "65536", "-1", " 8790", "8790 ", "x",
+            "", "00", "+0", "08790", "+8790", "65536", "-1", " 8790", "8790 ", "x",
         ] {
             assert_eq!(
                 port(lookup(Some(bad))),

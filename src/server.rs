@@ -84,6 +84,15 @@ pub fn listen(port: u16) -> io::Result<TcpListener> {
     TcpListener::from_std(socket.into())
 }
 
+/// Port, na którym gniazdo `socket` jest związane: przy porcie `0` ten, który dał system.
+pub fn bound_port(socket: impl std::os::fd::AsFd) -> io::Result<u16> {
+    socket2::SockRef::from(&socket)
+        .local_addr()?
+        .as_socket()
+        .map(|address| address.port())
+        .ok_or_else(|| io::Error::other("the socket of the cell is not TCP"))
+}
+
 /// Gniazdo, które część robocza dostaje od nadzorcy ([`crate::supervisor`]) jako stdin, w środowisku
 /// tokio. Część robocza nigdy nie wiąże portu sama: deskryptor musi być gniazdem TCP, które już
 /// nasłuchuje na `port`, inaczej to błąd.

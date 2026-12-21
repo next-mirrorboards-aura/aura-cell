@@ -131,7 +131,10 @@ nadzorca. Klucz TLS powstaje w części roboczej, więc po restarcie jest nowy; 
 klucz z raportu do swojego nonce. Gdy pada sam nadzorca, kontener restartuje kubelet i okno
 zostaje jak bez nadzorcy, ale nadzorca nie przyjmuje żadnego wejścia z sieci.
 
-`AURA_CELL_PORT` zmienia port; operator go nie ustawia, ustawiają go testy.
+`AURA_CELL_PORT` zmienia port; operator go nie ustawia, ustawiają go testy. `0` to port od
+systemu, zgłoszony w wierszu `holding the port` (pole `port`): nadzorca wiąże go od razu i podaje
+częściom roboczym w `AURA_CELL_PORT`, więc test nadzorcy nie trzyma numeru portu, którego nikt
+nie związał. Część robocza i sonda `ready` przy `0` odmawiają: port zna tylko nadzorca.
 
 ## Sonda
 

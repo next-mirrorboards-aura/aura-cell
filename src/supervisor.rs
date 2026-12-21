@@ -58,8 +58,9 @@ impl Backoff {
 }
 
 /// Nadzoruje części robocze `program serve` na gnieździe `socket`, aż przyjdzie SIGTERM albo
-/// SIGINT. Musi iść w środowisku tokio z sygnałami.
+/// SIGINT. Musi iść w środowisku tokio z sygnałami. Port części roboczych to port gniazda.
 pub async fn supervise(socket: OwnedFd, program: PathBuf) -> io::Result<()> {
+    let port = crate::server::bound_port(&socket)?;
     // Sygnały rejestruje przed pierwszą częścią roboczą: SIGCHLD jej końca nie może przepaść.
     let mut children = signal(SignalKind::child())?;
     let mut terminate = signal(SignalKind::terminate())?;
@@ -71,7 +72,7 @@ pub async fn supervise(socket: OwnedFd, program: PathBuf) -> io::Result<()> {
         let started = Instant::now();
         // Część robocza, która nie wystartowała (np. brak procesów albo pamięci na fork), to też
         // koniec części roboczej: nadzorca wraca do niej po przerwie i nie oddaje portu.
-        match start(&socket, &program).and_then(|worker| pid_of(&worker)) {
+        match start(&socket, &program, port).and_then(|worker| pid_of(&worker)) {
             Ok(pid) => {
                 tracing::info!(pid = pid.as_raw_nonzero().get(), "worker started");
                 let status = loop {
@@ -113,15 +114,17 @@ pub async fn supervise(socket: OwnedFd, program: PathBuf) -> io::Result<()> {
     }
 }
 
-/// Część robocza na gnieździe `socket`: `program serve` z gniazdem jako stdin.
+/// Część robocza na gnieździe `socket`: `program serve` z gniazdem jako stdin i z
+/// `AURA_CELL_PORT` równym portowi `port`, który gniazdo ma (także gdy nadzorca dostał `0`).
 ///
 /// Nasłuchujące gniazdo przychodzi jako fd 0, jak w inetd w trybie `wait`: std bez `pre_exec`
 /// (`unsafe`) przekazuje dziecku tylko deskryptory 0–2, a pozostałe mają `CLOEXEC`. `serve` przyjmuje
 /// je tylko jako nasłuchujące gniazdo strumieniowe TCP na porcie komórki
 /// ([`crate::server::inherited`]) i nigdy nie wiąże portu sama.
-fn start(socket: &OwnedFd, program: &PathBuf) -> io::Result<Child> {
+fn start(socket: &OwnedFd, program: &PathBuf, port: u16) -> io::Result<Child> {
     Command::new(program)
         .arg("serve")
+        .env("AURA_CELL_PORT", port.to_string())
         .stdin(Stdio::from(socket.try_clone()?))
         .spawn()
 }

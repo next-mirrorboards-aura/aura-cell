@@ -715,7 +715,20 @@ async fn a_report_binds_the_lease_of_the_cell() {
     cell.stop().await;
 }
 
-/// Nadzorca komórki (`aura-cell` bez argumentów) jako proces, na porcie z puli testu, z dziennikiem
+/// Najdłuższe czekanie na wiersz nadzorcy albo koniec jego stderr: kończy tylko test, który
+/// zawisł; zwykle przychodzą po milisekundach.
+const HUNG: Duration = Duration::from_secs(30);
+
+/// Nadzorca zaraz po starcie: proces, dziennik, port z wiersza `holding the port` (kanał zamyka
+/// się z końcem stderr) i wątek, który czyta stderr.
+struct Spawned {
+    process: std::process::Child,
+    log: Arc<Mutex<String>>,
+    holding: std::sync::mpsc::Receiver<Option<u16>>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+/// Nadzorca komórki (`aura-cell` bez argumentów) jako proces, na porcie od systemu, z dziennikiem
 /// z jego stderr i stderr jego części roboczych.
 struct Supervised {
     process: std::process::Child,
@@ -735,16 +748,37 @@ impl Supervised {
         Supervised::with(&[("AURA_CELL_LEASE", &lease().to_string())])
     }
 
+    /// `AURA_CELL_PORT=0`: port daje system nadzorcy, który go wiąże i zgłasza w wierszu
+    /// `holding the port`; test nigdy nie trzyma numeru portu, którego nikt nie związał.
     fn with(environment: &[(&str, &str)]) -> Supervised {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let Spawned {
+            mut process,
+            log,
+            holding,
+            ..
+        } = Supervised::spawn(environment);
+        // Nadzorca, który kończy się przed tym wierszem, zamyka stderr, a z nim kanał.
+        let port = match holding.recv_timeout(HUNG) {
+            Ok(Some(port)) => port,
+            outcome => {
+                stop(&mut process);
+                panic!(
+                    "the supervisor did not hold a port ({outcome:?}):\n{}",
+                    log.lock().unwrap()
+                )
+            }
+        };
+
+        Supervised { process, port, log }
+    }
+
+    /// Nadzorca na porcie od systemu z wątkiem, który czyta jego stderr do dziennika i podaje
+    /// port z wiersza `holding the port`.
+    fn spawn(environment: &[(&str, &str)]) -> Spawned {
         let mut process = std::process::Command::new(env!("CARGO_BIN_EXE_aura-cell"))
             .env_clear()
             .envs(environment.iter().copied())
-            .env("AURA_CELL_PORT", port.to_string())
+            .env("AURA_CELL_PORT", "0")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -754,16 +788,29 @@ impl Supervised {
         let log = Arc::new(Mutex::new(String::new()));
         let stderr = process.stderr.take().unwrap();
         let written = Arc::clone(&log);
-        std::thread::spawn(move || {
+        let (held, holding) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
             use std::io::BufRead;
             for line in io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                if line.contains("holding the port") {
+                    let port = line
+                        .split("port=")
+                        .nth(1)
+                        .and_then(|port| port.split_whitespace().next()?.parse::<u16>().ok());
+                    let _ = held.send(port);
+                }
                 let mut log = written.lock().unwrap();
                 log.push_str(&line);
                 log.push('\n');
             }
         });
 
-        Supervised { process, port, log }
+        Spawned {
+            process,
+            log,
+            holding,
+            reader,
+        }
     }
 
     fn address(&self) -> SocketAddr {
@@ -830,26 +877,30 @@ impl Supervised {
 }
 
 impl Drop for Supervised {
-    /// SIGTERM, żeby nadzorca zakończył też część roboczą (SIGKILL zostawiłby ją sierotą z
-    /// gniazdem), a SIGKILL dopiero po czasie nadzorcy na zatrzymanie.
     fn drop(&mut self) {
-        if let Ok(Some(_)) = self.process.try_wait() {
+        stop(&mut self.process);
+    }
+}
+
+/// Zatrzymuje nadzorcę `process`: SIGTERM, żeby zakończył też część roboczą (SIGKILL zostawiłby
+/// ją sierotą z gniazdem i z końcem stderr nadzorcy), a SIGKILL dopiero po czasie nadzorcy na
+/// zatrzymanie.
+fn stop(process: &mut std::process::Child) {
+    if let Ok(Some(_)) = process.try_wait() {
+        return;
+    }
+    let pid = rustix::process::Pid::from_raw(process.id() as i32).unwrap();
+    let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    let deadline =
+        std::time::Instant::now() + aura_cell::supervisor::STOP_TIMEOUT + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if let Ok(Some(_)) = process.try_wait() {
             return;
         }
-        let pid = rustix::process::Pid::from_raw(self.process.id() as i32).unwrap();
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
-        let deadline = std::time::Instant::now()
-            + aura_cell::supervisor::STOP_TIMEOUT
-            + Duration::from_secs(2);
-        while std::time::Instant::now() < deadline {
-            if let Ok(Some(_)) = self.process.try_wait() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+        std::thread::sleep(Duration::from_millis(10));
     }
+    let _ = process.kill();
+    let _ = process.wait();
 }
 
 /// Czy port jest zajęty dla gniazda `domain` (`only_v6` dla IPv6) z `SO_REUSEADDR` i, gdy
@@ -971,9 +1022,9 @@ async fn a_worker_that_fails_at_once_comes_back_ever_slower() {
     );
 }
 
-/// Nadzorca ze złą konfiguracją kończy się od razu błędem, bez części roboczej i bez portu.
+/// Nadzorca ze złą konfiguracją kończy się błędem, zanim związał port i uruchomił część roboczą.
 #[test]
-fn a_supervisor_of_a_bad_configuration_ends_at_once() {
+fn a_supervisor_of_a_bad_configuration_ends_before_it_holds_the_port() {
     for (what, environment) in [
         ("no lease", vec![("AURA_CELL_DEV", "1")]),
         (
@@ -999,22 +1050,52 @@ fn a_supervisor_of_a_bad_configuration_ends_at_once() {
                 )
             })
             .collect();
-        let mut cell = Supervised::with(&environment);
-        let mut status = None;
-        for _ in 0..300 {
-            status = cell.process.try_wait().unwrap();
-            if status.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        let Spawned {
+            mut process,
+            log,
+            holding,
+            reader,
+        } = Supervised::spawn(&environment);
+        // Koniec stderr zamyka kanał: nadzorca skończył się bez wiersza `holding the port`.
+        let held = holding.recv_timeout(HUNG);
+        if held != Err(std::sync::mpsc::RecvTimeoutError::Disconnected) {
+            stop(&mut process);
         }
-        let log = cell.log.lock().unwrap().clone();
-        assert!(
-            status.is_some_and(|status| !status.success()),
-            "{what}: {status:?}\n{log}"
+        let status = process.wait().unwrap();
+        reader.join().unwrap();
+        let log = log.lock().unwrap().clone();
+        assert_eq!(
+            held,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+            "{what}: it held a port or did not end\n{log}"
         );
-        assert!(cell.workers().is_empty(), "{what}: a worker started\n{log}");
+        assert!(!status.success(), "{what}: {status:?}\n{log}");
+        assert!(
+            !log.contains("worker started"),
+            "{what}: a worker started\n{log}"
+        );
     }
+}
+
+/// Część robocza z `AURA_CELL_PORT=0` odmawia: port od systemu zna tylko nadzorca, który podaje
+/// częściom roboczym port związany.
+#[test]
+fn a_worker_refuses_the_port_of_the_system() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_aura-cell"))
+        .arg("serve")
+        .env_clear()
+        .env("AURA_CELL_DEV", "1")
+        .env("AURA_CELL_LEASE", lease().to_string())
+        .env("AURA_CELL_PORT", "0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("AURA_CELL_PORT is 0: a worker gets the bound port from its supervisor"),
+        "{stderr}"
+    );
 }
 
 /// Część robocza nie wiąże portu sama: bez nasłuchującego gniazda TCP na swoim porcie jako stdin
