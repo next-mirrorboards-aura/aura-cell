@@ -12,12 +12,15 @@
 //! - [`ready`]: sonda operatora, czy porty trzymają procesy tego kontenera, a dzieci żyją;
 //! - [`lease`]: najem komórki, który wiąże `report_data`;
 //! - [`link`]: ramki łącza `serve` ↔ strażnik;
+//! - [`guard_link`]: łącze ze strażnikiem po stronie `serve` (tylko Linux);
 //! - [`config`]: ustawienia `AURA_CELL_*` od operatora.
 
 pub mod binding;
 pub mod config;
 #[cfg(target_os = "linux")]
 pub mod control;
+#[cfg(target_os = "linux")]
+pub mod guard_link;
 pub mod lease;
 pub mod link;
 pub mod rate;
