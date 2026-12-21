@@ -34,6 +34,7 @@ mod cell {
     use aura_cell::report::{self, Reporter, System, TSM_REPORT, Tsm};
     use aura_cell::secrets::{NoKey, OfferKey, Opener};
     use aura_cell::server::{self, Cell, Limits};
+    use aura_cell::source::PodAddresses;
     use aura_cell::supervisor::Child;
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -122,15 +123,23 @@ mod cell {
     /// Pierwszy krok dziecka: bez zrzutów pamięci i bez `ptrace` innych procesów tego użytkownika
     /// (M1 przeglądu planu S4) i pierwsze do zabicia przy braku pamięci (nadzorca, który trzyma
     /// porty, zostaje).
+    ///
+    /// `oom_score_adj` idzie przed `NotDumpable`: po nim pliki `/proc/self` należą do roota, więc
+    /// dziecko bez roota (osobne UID po S4.10) nie zapisałoby go (L-3 przeglądu kodu S4).
     fn harden() -> Outcome {
-        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
         std::fs::write("/proc/self/oom_score_adj", "1000")?;
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
         Ok(())
     }
 
-    /// [`Control::Start`] od nadzorcy z gniazda sterującego (stdin).
+    /// [`Control::Start`] od nadzorcy z gniazda sterującego (stdin). Gniazdo przechodzi na
+    /// deskryptor z `CLOEXEC`, a na stdin idzie `/dev/null`: podproces dziecka nie dziedziczy
+    /// gniazda, którym przychodzą końce łącza (L-2 przeglądu kodu S4).
     fn child() -> Result<(OwnedFd, u64, OwnedFd, OwnedFd), Box<dyn std::error::Error>> {
         let control = std::io::stdin().as_fd().try_clone_to_owned()?;
+        let null = std::fs::File::open("/dev/null")?;
+        rustix::stdio::dup2_stdin(&null)?;
+        drop(null);
         match control::receive(&control)? {
             Some(Control::Start {
                 generation,
@@ -164,11 +173,13 @@ mod cell {
             guard_link
         };
         let inbox = Arc::new(Inbox::new(Arc::clone(&link), Arc::new(Unopened)));
+        let pod = PodAddresses::read(Path::new("/proc"))?;
         let cell = Arc::new(Cell {
             reporter,
             binding,
             lease,
             inbox,
+            pod,
         });
         runtime.block_on(run(
             listener,

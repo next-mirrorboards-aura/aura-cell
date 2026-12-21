@@ -44,6 +44,13 @@ impl Bucket {
     }
 
     /// Bierze żeton w chwili `now`, jeśli jest; czas, który się cofa, nie dokłada żetonów.
+    /// Czy kubełek jest pełny w chwili `now`: źródło było bezczynne dość długo.
+    pub fn full(&self, now: Instant) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let elapsed = now.saturating_duration_since(state.last).as_secs_f64();
+        state.tokens + elapsed * self.per_second >= self.burst
+    }
+
     pub fn take(&self, now: Instant) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let elapsed = now.saturating_duration_since(state.last).as_secs_f64();

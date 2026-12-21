@@ -49,7 +49,7 @@ impl Inbox {
                 .as_ref()
                 .map(|linked| linked.generation);
             if now != generation {
-                self.offers.forget();
+                self.offers.forget_except(now);
                 generation = now;
             }
         }

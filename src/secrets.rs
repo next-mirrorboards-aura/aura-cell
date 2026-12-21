@@ -84,7 +84,7 @@ impl fmt::Debug for Opened {
 #[error("the package does not open: {0}")]
 pub struct OpenRefusal(pub &'static str);
 
-/// Klucz HPKE oferty.
+/// Klucz HPKE oferty. Jego `Debug` nie pokazuje klucza prywatnego (`Offers` i tak go nie woła).
 pub trait OfferKey: Send + Sync + fmt::Debug {
     /// Klucz publiczny, który raport wiąże.
     fn public(&self) -> [u8; 32];
@@ -104,11 +104,22 @@ pub trait Opener: Send + Sync + fmt::Debug {
     fn generate(&self) -> Result<Box<dyn OfferKey>, NoKey>;
 }
 
-#[derive(Debug)]
 struct Offer {
     generation: u64,
     made: Instant,
     key: Arc<dyn OfferKey>,
+}
+
+/// Bez klucza: tylko generacja, wiek i klucz publiczny (L-4 przeglądu kodu S4).
+impl fmt::Debug for Offer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Offer")
+            .field("generation", &self.generation)
+            .field("made", &self.made)
+            .field("public", &self.key.public())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Offer {
@@ -117,11 +128,18 @@ impl Offer {
     }
 }
 
-/// Klucze ofert bieżącej generacji: najwyżej bieżący i poprzedni.
+/// Klucze ofert bieżącej generacji: najwyżej bieżący i poprzedni. Klucze starszych generacji
+/// znikają przy każdym użyciu; pytanie z generacją starszą niż klucze nie rusza kluczy (L-5
+/// przeglądu kodu S4: spóźnione żądanie nie kasuje klucza nowej generacji).
 #[derive(Debug)]
 pub struct Offers {
     opener: Arc<dyn Opener>,
     keys: Mutex<Vec<Offer>>,
+}
+
+/// Zostawia klucze generacji `generation` i nowszych, żywe w `now`.
+fn prune(keys: &mut Vec<Offer>, generation: u64, now: Instant) {
+    keys.retain(|offer| offer.generation >= generation && offer.left(now) > Duration::ZERO);
 }
 
 impl Offers {
@@ -135,7 +153,10 @@ impl Offers {
     /// Klucz publiczny do raportu generacji `generation` i czas, który mu zostaje.
     pub fn for_quote(&self, generation: u64, now: Instant) -> Result<([u8; 32], Duration), NoKey> {
         let mut keys = self.keys.lock().expect("the offers lock is not poisoned");
-        keys.retain(|offer| offer.generation == generation && offer.left(now) > Duration::ZERO);
+        prune(&mut keys, generation, now);
+        if keys.iter().any(|offer| offer.generation > generation) {
+            return Err(NoKey("the link has a newer generation"));
+        }
         if let Some(offer) = keys.last()
             && offer.left(now) >= OFFER_MARGIN
         {
@@ -164,12 +185,12 @@ impl Offers {
         now: Instant,
     ) -> Result<(Opened, [u8; 32]), OpenRefusal> {
         let mut keys = self.keys.lock().expect("the offers lock is not poisoned");
-        keys.retain(|offer| offer.generation == generation && offer.left(now) > Duration::ZERO);
-        if keys.is_empty() {
-            return Err(OpenRefusal("no_offer"));
-        }
+        prune(&mut keys, generation, now);
         let mut refusal = OpenRefusal("no_offer");
         for index in (0..keys.len()).rev() {
+            if keys[index].generation != generation {
+                continue;
+            }
             match keys[index].key.open(package, recipient) {
                 Ok(opened) => {
                     let public = keys[index].key.public();
@@ -182,12 +203,12 @@ impl Offers {
         Err(refusal)
     }
 
-    /// Zapomina każdy klucz: łącze się skończyło albo przyszło nowe.
-    pub fn forget(&self) {
+    /// Zapomina klucze każdej generacji poza `current`; bez łącza (`None`) wszystkie.
+    pub fn forget_except(&self, current: Option<u64>) {
         self.keys
             .lock()
             .expect("the offers lock is not poisoned")
-            .clear();
+            .retain(|offer| Some(offer.generation) == current);
     }
 }
 
@@ -320,12 +341,65 @@ pub(crate) mod tests {
             Err(OpenRefusal("decrypt"))
         ));
 
-        offers.forget();
+        offers.forget_except(None);
         let sealed = package(second, [0x5e; 32], 7, 9);
         assert!(matches!(
             offers.open(2, &sealed, &recipient(), now),
             Err(OpenRefusal("no_offer"))
         ));
+    }
+
+    /// L-5 przeglądu kodu S4: spóźnione żądanie starszej generacji nie kasuje klucza nowej ani nie
+    /// dostaje klucza dla starej, a `follow` zapomina tylko inne generacje.
+    #[test]
+    fn a_late_request_of_an_older_generation_leaves_the_newer_key() {
+        let offers = offers();
+        let now = Instant::now();
+        let (newer, _) = offers.for_quote(2, now).unwrap();
+        assert_eq!(
+            offers.for_quote(1, now),
+            Err(NoKey("the link has a newer generation"))
+        );
+        let sealed = package(newer, [0x5e; 32], 7, 9);
+        assert!(matches!(
+            offers.open(1, &sealed, &recipient(), now),
+            Err(OpenRefusal("no_offer"))
+        ));
+        offers.forget_except(Some(2));
+        assert!(offers.open(2, &sealed, &recipient(), now).is_ok());
+    }
+
+    /// L-4 przeglądu kodu S4: `Debug` ofert nie woła `Debug` klucza.
+    #[test]
+    fn the_offers_do_not_show_their_keys() {
+        #[derive(Debug)]
+        struct Leaky {
+            #[allow(dead_code)]
+            private: [u8; 4],
+        }
+        impl OfferKey for Leaky {
+            fn public(&self) -> [u8; 32] {
+                [1; 32]
+            }
+            fn open(&self, _: &[u8], _: &Recipient) -> Result<Opened, OpenRefusal> {
+                Err(OpenRefusal("decrypt"))
+            }
+        }
+        #[derive(Debug)]
+        struct LeakyOpener;
+        impl Opener for LeakyOpener {
+            fn generate(&self) -> Result<Box<dyn OfferKey>, NoKey> {
+                Ok(Box::new(Leaky { private: [0xab; 4] }))
+            }
+        }
+        let offers = Offers::new(Arc::new(LeakyOpener));
+        offers.for_quote(1, Instant::now()).unwrap();
+        let shown = format!("{offers:?}");
+        assert!(shown.contains("generation: 1"), "{shown}");
+        assert!(
+            !shown.contains("private") && !shown.contains("171"),
+            "{shown}"
+        );
     }
 
     /// Odmowa klucza przechodzi z nazwą, a klucz zostaje: pakiet nie do tego odbiorcy go nie zużywa.

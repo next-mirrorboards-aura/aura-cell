@@ -20,9 +20,9 @@
 //! - `GET /readyz` daje `ok`, gdy strażnik tego najmu ma klucz stanu (H1 przeglądu planu S4),
 //!   inaczej 503 (sonda gotowości).
 //!
-//! Domena sekretów (`/quote` z `secrets` i `/secrets`) odmawia (403) źródłom z samego poda: z pętli
-//! zwrotnej i z adresu, na który przyszło połączenie (najemca, M6). Ma własny limit tempa, więc
-//! raporty najemcy jej nie wyczerpią. 503 w domenie sekretów mówi, że komórka teraz nie przyjmuje
+//! Domena sekretów (`/quote` z `secrets` i `/secrets`) odmawia (403) źródłom z samego poda
+//! ([`Source::Pod`]: najemca, M6). Ma własny limit tempa na każde źródło ([`Rates`]), więc ani
+//! raporty najemcy, ani jeden obcy go nie wyczerpią. 503 w domenie sekretów mówi, że komórka teraz nie przyjmuje
 //! (brak strażnika, jego stanu albo klucza oferty) albo, przy `/secrets` po otwarciu pakietu, że
 //! wynik jest nieznany: nadawca rozstrzyga po `/info` i nowym raporcie.
 //!
@@ -32,14 +32,15 @@
 //! Każde połączenie niesie jedno żądanie (bez keep-alive) i ma [`Limits::connection`] na całość:
 //! uzgodnienie TLS, żądanie z ciałem i odpowiedź. Połączenie, które sączy ciało, nie trzyma więc
 //! miejsca z [`MAX_CONNECTIONS`] dłużej. Jedno źródło (sam pod liczy się jako jedno) ma najwyżej
-//! [`MAX_CONNECTIONS_PER_SOURCE`] połączeń naraz; kolejne zamyka od razu (M6).
+//! [`crate::source::MAX_CONNECTIONS_PER_SOURCE`] połączeń naraz; kolejne zamyka od razu (M6).
+//! Sonda też łączy się z poda: najemca, który trzyma cały udział poda, robi komórkę NotReady,
+//! ale tylko swoją (L-1 przeglądu kodu S4, przyjęte: szkodzi sobie, nie nadawcy ani innym).
 
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -63,6 +64,7 @@ use crate::link::{Deliver, FrameId, Outcome, RefusalCode};
 use crate::rate::{Bucket, REPORT_BURST, REPORTS_PER_SECOND};
 use crate::report::Reporter;
 use crate::secrets::{HPKE_SUITE, MAX_PACKAGE, Recipient};
+use crate::source::{PodAddresses, Rates, Shares, Source};
 
 /// Wersja protokołu w `/info`: 6 od najmu w `report_data`; 5 to `report_data` ze znacznikiem
 /// rodzaju bez najmu (FW-279), a 4 sidecar Go, który niósł nonce bez zmian.
@@ -73,9 +75,6 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Najwięcej połączeń naraz; kolejne czekają na wolne miejsce.
 pub const MAX_CONNECTIONS: usize = 64;
-
-/// Najwięcej połączeń naraz z jednego źródła; sam pod (pętla zwrotna i adres poda) to jedno źródło.
-pub const MAX_CONNECTIONS_PER_SOURCE: usize = 16;
 
 /// Największe ciało żądania: `/quote` ma około 110 bajtów.
 pub const MAX_BODY: usize = 4096;
@@ -204,6 +203,8 @@ pub struct Cell {
     pub lease: Lease,
     /// Łącze ze strażnikiem i klucze ofert.
     pub inbox: Arc<Inbox>,
+    /// Adresy interfejsów poda: połączenie z nich to sam pod ([`Source`]).
+    pub pod: PodAddresses,
 }
 
 #[derive(Deserialize)]
@@ -252,70 +253,11 @@ struct SecretsResponse {
     held: String,
 }
 
-/// Źródło połączenia: sam pod (pętla zwrotna albo adres, na który przyszło) albo inny adres.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Source {
-    Pod,
-    Peer(IpAddr),
-}
-
-impl Source {
-    fn of(peer: SocketAddr, local: SocketAddr) -> Source {
-        let peer = peer.ip().to_canonical();
-        if peer.is_loopback() || peer == local.ip().to_canonical() {
-            Source::Pod
-        } else {
-            Source::Peer(peer)
-        }
-    }
-}
-
-/// Liczniki połączeń na źródło.
-#[derive(Debug, Default)]
-struct Sources(Mutex<HashMap<Source, usize>>);
-
-/// Miejsce źródła; zwalnia się z końcem połączenia.
-struct SourceSlot {
-    sources: Arc<Sources>,
-    source: Source,
-}
-
-impl Sources {
-    fn take(self: &Arc<Self>, source: Source) -> Option<SourceSlot> {
-        let mut counts = self.0.lock().expect("the sources lock is not poisoned");
-        let count = counts.entry(source).or_default();
-        if *count >= MAX_CONNECTIONS_PER_SOURCE {
-            return None;
-        }
-        *count += 1;
-        Some(SourceSlot {
-            sources: Arc::clone(self),
-            source,
-        })
-    }
-}
-
-impl Drop for SourceSlot {
-    fn drop(&mut self) {
-        let mut counts = self
-            .sources
-            .0
-            .lock()
-            .expect("the sources lock is not poisoned");
-        if let Some(count) = counts.get_mut(&self.source) {
-            *count -= 1;
-            if *count == 0 {
-                counts.remove(&self.source);
-            }
-        }
-    }
-}
-
 /// Zasady połączeń: limity tempa raportów bez sekretów i osobno domeny sekretów oraz to, czy
 /// domena sekretów przyjmuje sam pod.
 struct Rules {
     reports: Bucket,
-    secrets: Bucket,
+    secrets: Rates,
     pod_secrets: bool,
 }
 
@@ -328,11 +270,11 @@ pub async fn serve(
 ) -> Result<(), BindingError> {
     let acceptor = TlsAcceptor::from(Arc::new(cell.binding.server_config()?));
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let sources = Arc::new(Sources::default());
+    let shares = Arc::new(Shares::default());
     let now = Instant::now();
     let rules = Arc::new(Rules {
         reports: Bucket::new(limits.reports_per_second, limits.report_burst, now),
-        secrets: Bucket::new(limits.reports_per_second, limits.report_burst, now),
+        secrets: Rates::new(limits.reports_per_second, limits.report_burst),
         pod_secrets: limits.pod_secrets,
     });
     tokio::pin!(shutdown);
@@ -357,13 +299,13 @@ pub async fn serve(
         };
 
         let source = match stream.local_addr() {
-            Ok(local) => Source::of(peer, local),
+            Ok(local) => Source::of(peer, local, &cell.pod),
             Err(error) => {
                 tracing::debug!(%peer, %error, "the local address of a connection");
                 continue;
             }
         };
-        let Some(source_slot) = sources.take(source) else {
+        let Some(share) = shares.take(source) else {
             tracing::debug!(%peer, "too many connections from one source");
             continue;
         };
@@ -373,7 +315,7 @@ pub async fn serve(
         let rules = Arc::clone(&rules);
         tokio::spawn(async move {
             let _slot = slot;
-            let _source_slot = source_slot;
+            let _share = share;
             let connection = connect(acceptor, stream, source, cell, rules);
             match tokio::time::timeout(limits.connection, connection).await {
                 Ok(Ok(())) => {}
@@ -514,7 +456,7 @@ async fn quote(
             if let Some(refusal) = from_the_pod(rules, source) {
                 return refusal;
             }
-            if !rules.secrets.take(Instant::now()) {
+            if !rules.secrets.take(source, Instant::now()) {
                 return too_many("too many reports");
             }
             let (generation, ready) = match cell.inbox.ready(&cell.lease) {
@@ -591,7 +533,7 @@ async fn secrets(
         Ok(body) => body,
         Err(response) => return response,
     };
-    if !rules.secrets.take(Instant::now()) {
+    if !rules.secrets.take(source, Instant::now()) {
         return too_many("too many deliveries");
     }
 

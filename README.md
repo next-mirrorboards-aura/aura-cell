@@ -62,8 +62,11 @@ którego nazwa jest skrótem tego najmu.
 Klucz oferty (HPKE) trzyma `serve` i należy do jednej generacji łącza ze strażnikiem: ginie
 z końcem łącza, więc pakiet zapieczętowany przed restartem strażnika nie otworzy się u nowego
 (FW-309). Klucz żyje najwyżej 5 minut i otwiera jeden pakiet; raport dostaje nowy, gdy bieżącemu
-zostaje mniej niż minuta. Domena sekretów odmawia (403) źródłom z samego poda (pętla zwrotna
-i adres, na który przyszło połączenie: najemca) i ma własny limit tempa.
+zostaje mniej niż minuta. Domena sekretów odmawia (403) źródłom z samego poda, czyli najemcy:
+połączeniom, w których którakolwiek strona to pętla zwrotna albo adres łącza lokalnego, adres
+nadawcy to adres, na który przyszło, albo adres nadawcy należy do adresów poda (z `/proc/net/if_inet6`
+i `/proc/net/fib_trie` przy starcie `serve`). Ma też własny limit tempa na każde źródło (IPv4 po
+adresie, IPv6 po sieci /64).
 
 Błędy to krótki tekst: 400, 403, 413 i 415 dla żądania, 429 ponad limit tempa (z `Retry-After:
 1`), 503, gdy nie ma raportu (szczegół idzie tylko do dziennika), 404 i 405. HTTP/1.1, TLS 1.2
@@ -80,7 +83,8 @@ Limity:
 - połączenie niesie jedno żądanie (bez keep-alive), więc połączenie, które sączy ciało, nie
   trzyma miejsca dłużej;
 - połączeń naraz jest najwyżej 64, z jednego źródła 16 (sam pod to jedno źródło), więc najemca
-  nie zajmie miejsc nadawcy sekretów;
+  nie zajmie miejsc nadawcy sekretów. Sonda też łączy się z poda: najemca, który trzyma cały
+  udział poda, robi NotReady tylko swoją komórkę;
 - raportów jest najwyżej 4 na sekundę, z zapasem 8 naraz. PSP (SNP) i QGS (TDX) są wspólne dla
   wszystkich maszyn hosta, więc najemca nie może zasypać ich raportami przez `localhost`.
 

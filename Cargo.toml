@@ -45,7 +45,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = "1.8"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1", features = ["mount", "net"] }
+rustix = { version = "1.1", features = ["mount", "net", "stdio"] }
 
 # Klient testów czyta SPKI certyfikatu serwera (rustls-webpki), żeby przypiąć klucz związany raportem.
 [dev-dependencies]

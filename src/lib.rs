@@ -6,6 +6,7 @@
 //! - [`binding`]: klucz TLS tego uruchomienia i powiązanie raportu z nim;
 //! - [`server`]: `POST /quote`, `POST /secrets`, `GET /info` i `GET /healthz` przez HTTPS (tylko
 //!   Linux);
+//! - [`source`]: źródło połączenia, udziały połączeń i limit tempa na źródło;
 //! - [`rate`]: limit tempa raportów;
 //! - [`supervisor`]: nadzorca, który trzyma oba porty przez restarty dzieci `serve` i strażnika
 //!   (tylko Linux);
@@ -34,6 +35,7 @@ pub mod report;
 pub mod secrets;
 #[cfg(target_os = "linux")]
 pub mod server;
+pub mod source;
 #[cfg(target_os = "linux")]
 pub mod supervisor;
 

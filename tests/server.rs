@@ -26,6 +26,7 @@ use aura_cell::secrets::{
     HPKE_SUITE, NoKey, OFFER_LIFETIME, OfferKey, OpenRefusal, Opened, Opener, Recipient,
 };
 use aura_cell::server::{Cell, Limits, listen, serve};
+use aura_cell::source::PodAddresses;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
@@ -279,6 +280,7 @@ impl Running {
             binding: Binding::generate().unwrap(),
             lease: lease(),
             inbox,
+            pod: PodAddresses::default(),
         });
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
@@ -912,6 +914,7 @@ async fn the_cell_listens_on_ipv6_and_ipv4_at_once() {
             Arc::new(GuardLink::default()),
             Arc::new(FakeOpener::default()),
         )),
+        pod: PodAddresses::default(),
     });
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
@@ -1190,6 +1193,114 @@ async fn a_silent_guard_leaves_the_outcome_unknown() {
             "the outcome is unknown; read /info and ask for a new report"
         )
     );
+
+    cell.stop().await;
+}
+
+/// Gotowość (H1): każdy stan strażnika poza oczekiwaniem na klucz, tylko strażnik tego najmu.
+#[tokio::test]
+async fn the_cell_is_ready_once_its_guard_holds_a_state_key() {
+    let cell = Running::for_secrets().await;
+    for (generation, stage, status) in [
+        (1, GuardStage::AwaitingSecrets, 503),
+        (2, GuardStage::Starting, 200),
+        (3, GuardStage::Serving, 200),
+        (4, GuardStage::Refusing, 200),
+    ] {
+        let _guard = link_guard(&cell, generation, vec![ready(stage)], |_| None).await;
+        assert_eq!(
+            call(cell.address, "GET", "/readyz", b"").await.status,
+            status,
+            "{stage:?}"
+        );
+    }
+
+    cell.stop().await;
+}
+
+/// Ten sam pakiet dwa razy naraz: klucz oferty otwiera go raz, więc strażnik dostaje jedną dostawę.
+#[tokio::test]
+async fn one_package_sent_twice_at_once_is_delivered_once() {
+    let cell = Running::for_secrets().await;
+    let guard = link_guard(&cell, 1, vec![ready(GuardStage::AwaitingSecrets)], |_| {
+        Some(Outcome::Accepted { held: [3; 32] })
+    })
+    .await;
+    let quote = call(cell.address, "POST", "/quote", &secrets_quote())
+        .await
+        .json();
+    let sealed = package(&decode(&quote["hpke_key"]));
+    let (one, two) = tokio::join!(
+        deliver(cell.address, &sealed),
+        deliver(cell.address, &sealed)
+    );
+    let mut answers = [
+        (one.status, one.body.clone()),
+        (two.status, two.body.clone()),
+    ];
+    answers.sort();
+    assert_eq!(answers[0].0, 200);
+    assert_eq!(answers[1], (422, b"no_offer".to_vec()));
+    guard.taken.recv().unwrap();
+    assert!(guard.taken.try_recv().is_err(), "one delivery");
+
+    cell.stop().await;
+}
+
+/// Restart strażnika w trakcie dostawy: wynik nieznany od razu, klucz oferty zużyty, a nowy
+/// strażnik dostawy nie dostaje.
+#[tokio::test]
+async fn a_guard_restart_during_a_delivery_leaves_the_outcome_unknown() {
+    let cell = Running::for_secrets().await;
+    let (taken, take) = std::sync::mpsc::channel();
+    let first = link_guard(
+        &cell,
+        1,
+        vec![ready(GuardStage::AwaitingSecrets)],
+        move |_| {
+            taken.send(()).unwrap();
+            None
+        },
+    )
+    .await;
+    let quote = call(cell.address, "POST", "/quote", &secrets_quote())
+        .await
+        .json();
+    let sealed = package(&decode(&quote["hpke_key"]));
+    let delivering = {
+        let address = cell.address;
+        let sealed = sealed.clone();
+        tokio::spawn(async move { deliver(address, &sealed).await })
+    };
+    tokio::task::spawn_blocking(move || take.recv().unwrap())
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let second = link_guard(&cell, 2, vec![ready(GuardStage::AwaitingSecrets)], |_| {
+        Some(Outcome::Accepted { held: [3; 32] })
+    })
+    .await;
+    let answer = delivering.await.unwrap();
+    assert_eq!(
+        (answer.status, answer.text().as_str()),
+        (
+            503,
+            "the outcome is unknown; read /info and ask for a new report"
+        )
+    );
+    assert!(
+        started.elapsed() < aura_cell::guard_link::ANSWER_TIMEOUT,
+        "{:?}",
+        started.elapsed()
+    );
+    let again = deliver(cell.address, &sealed).await;
+    assert_eq!((again.status, again.text().as_str()), (422, "no_offer"));
+    assert!(
+        second.taken.try_recv().is_err(),
+        "nothing for the new guard"
+    );
+    drop(first);
 
     cell.stop().await;
 }
@@ -1912,6 +2023,11 @@ mod supervised {
             let serve = cell.children("serve")[0];
             let environ = std::fs::read(format!("/proc/{serve}/environ")).unwrap();
             assert!(!environ.windows(11).any(|window| window == b"AURA_GUARD_"));
+            // L-2 przeglądu kodu S4: gniazdo sterujące nie zostaje na stdin dziecka.
+            for child in [serve, cell.children("guard")[0]] {
+                let stdin = std::fs::read_link(format!("/proc/{child}/fd/0")).unwrap();
+                assert_eq!(stdin, Path::new("/dev/null"), "{child}");
+            }
         }
 
         let (port, guard_port, supervisor) = (cell.port, cell.guard_port, cell.process.id());
