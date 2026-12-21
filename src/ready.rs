@@ -1,5 +1,6 @@
-//! Sonda operatora `aura-cell ready` (AF-Q218 P5): czy port komórki nasłuchuje tylko w procesach
-//! tego kontenera i czy część robocza na nim odpowiada.
+//! Sonda operatora `aura-cell ready` (AF-Q218 P5): czy port komórki i port strażnika nasłuchują
+//! tylko w procesach tego kontenera, czy trzyma je nadzorca, czy oboje dzieci żyją i czy `serve`
+//! odpowiada.
 //!
 //! Kontener najemcy dzieli sieć poda i może nasłuchiwać na porcie, gdy komórka nie nasłuchuje,
 //! albo obok niej w drugiej rodzinie adresów (np. `[::]:8790` z `IPV6_V6ONLY`), ale nie dzieli
@@ -7,10 +8,11 @@
 //! być jednym z deskryptorów procesu, który `proc` tu pokazuje ([`ours`]). Sama odpowiedź na
 //! porcie niczego nie dowodzi.
 //!
-//! Gniazdo trzyma nadzorca ([`crate::supervisor`]) także w przerwie między częściami roboczymi,
-//! a jego kolejka przyjmuje wtedy połączenia TCP. Gotowa jest więc tylko komórka, w której część
-//! robocza (`aura-cell serve`) jest dzieckiem nadzorcy ([`worker`]; sama sonda to też aura-cell,
-//! ale nie to dziecko) i odpowiada `200` na `GET /healthz` po pełnym uzgodnieniu TLS ([`healthz`]).
+//! Gniazda trzyma nadzorca ([`crate::supervisor`], [`held`]) także w przerwie między dziećmi,
+//! a ich kolejka przyjmuje wtedy połączenia TCP. Gotowa jest więc tylko komórka, w której oboje
+//! dzieci (`aura-cell serve` i `aura-cell guard`) są dziećmi nadzorcy i trzymają swój port
+//! ([`child`]; sama sonda to też aura-cell, ale nie dziecko nadzorcy), a `serve` odpowiada `200`
+//! na `GET /healthz` po pełnym uzgodnieniu TLS ([`healthz`]).
 
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
@@ -45,35 +47,58 @@ pub enum ReadyError {
     Read { path: PathBuf, source: io::Error },
     #[error("{path}: a line of {fields} fields")]
     Line { path: PathBuf, fields: usize },
-    #[error("no worker of the supervisor {0}")]
-    NoWorker(u32),
-    #[error("the worker does not answer: {0}")]
+    #[error("the supervisor {supervisor} does not hold the port {port}")]
+    NotHeld { supervisor: u32, port: u16 },
+    #[error("no child {role} of the supervisor {supervisor}")]
+    NoChild { role: &'static str, supervisor: u32 },
+    #[error("serve does not answer: {0}")]
     Silent(String),
 }
 
-/// Sprawdza całą komórkę: port tylko w procesach `proc` ([`ours`]), część robocza nadzorcy
-/// `supervisor` ([`worker`]) i jej odpowiedź na porcie ([`healthz`]).
-/// Port 0 (od systemu, [`crate::config::port`]) to [`ReadyError::SystemPort`]: sonda nie wie,
-/// który port komórka trzyma.
-pub fn ready(proc: &Path, port: u16, supervisor: u32) -> Result<(), ReadyError> {
-    if port == 0 {
+/// Sprawdza całą komórkę: port komórki `port` i port strażnika `guard_port` tylko w procesach
+/// `proc` ([`ours`]) i u nadzorcy `supervisor` ([`held`]), dzieci `serve` i `guard` ([`child`])
+/// i odpowiedź `serve` na porcie ([`healthz`]). Port 0 (od systemu, [`crate::config::port`]) to
+/// [`ReadyError::SystemPort`]: sonda nie wie, który port komórka trzyma.
+pub fn ready(proc: &Path, port: u16, guard_port: u16, supervisor: u32) -> Result<(), ReadyError> {
+    if port == 0 || guard_port == 0 {
         return Err(ReadyError::SystemPort);
     }
-    let listening = ours(proc, port)?;
-    worker(proc, supervisor, &listening)?;
+    let serving = ours(proc, port)?;
+    let guarding = ours(proc, guard_port)?;
+    held(proc, supervisor, port, &serving)?;
+    held(proc, supervisor, guard_port, &guarding)?;
+    child(proc, supervisor, "serve", &serving)?;
+    child(proc, supervisor, "guard", &guarding)?;
     healthz(port, HEALTHZ_TIMEOUT)
 }
 
-/// Sprawdza, czy wśród procesów `proc` jest część robocza: dziecko `supervisor` z argumentami
-/// dokładnie `[program, "serve"]`, z tym samym plikiem programu co nadzorca i z jednym z gniazd
-/// `listening` (i-węzłów nasłuchujących na porcie) jako stdin.
-pub fn worker(
+/// Sprawdza, czy nadzorca `supervisor` trzyma wśród swoich deskryptorów każde gniazdo `listening`
+/// portu `port`.
+pub fn held(
     proc: &Path,
     supervisor: u32,
+    port: u16,
     listening: &BTreeSet<String>,
 ) -> Result<(), ReadyError> {
-    let program = std::fs::read_link(proc.join(supervisor.to_string()).join("exe"))
-        .map_err(|_| ReadyError::NoWorker(supervisor))?;
+    let own = descriptors(&proc.join(supervisor.to_string()));
+    if listening.iter().all(|inode| own.contains(inode)) {
+        return Ok(());
+    }
+    Err(ReadyError::NotHeld { supervisor, port })
+}
+
+/// Sprawdza, czy wśród procesów `proc` jest dziecko `role`: dziecko `supervisor` z argumentami
+/// dokładnie `[program, role]`, z tym samym plikiem programu co nadzorca i z jednym z gniazd
+/// `listening` (i-węzłów nasłuchujących na jego porcie) wśród swoich deskryptorów.
+pub fn child(
+    proc: &Path,
+    supervisor: u32,
+    role: &'static str,
+    listening: &BTreeSet<String>,
+) -> Result<(), ReadyError> {
+    let none = || ReadyError::NoChild { role, supervisor };
+    let program =
+        std::fs::read_link(proc.join(supervisor.to_string()).join("exe")).map_err(|_| none())?;
 
     let processes = std::fs::read_dir(proc).map_err(|source| ReadyError::Read {
         path: proc.to_owned(),
@@ -99,18 +124,30 @@ pub fn worker(
             .collect();
         if parent(&stat) == Some(supervisor)
             && arguments.len() == 2
-            && arguments[1] == b"serve"
+            && arguments[1] == role.as_bytes()
             && std::fs::read_link(process.path().join("exe")).is_ok_and(|exe| exe == program)
-            && std::fs::read_link(process.path().join("fd/0")).is_ok_and(|stdin| {
-                socket_inode(&stdin.to_string_lossy())
-                    .is_some_and(|inode| listening.contains(inode))
-            })
+            && descriptors(&process.path())
+                .iter()
+                .any(|inode| listening.contains(inode))
         {
             return Ok(());
         }
     }
 
-    Err(ReadyError::NoWorker(supervisor))
+    Err(none())
+}
+
+/// I-węzły gniazd wśród deskryptorów procesu `process` (katalogu w `proc`); proces, którego
+/// deskryptorów nie widać albo który zniknął, nie ma żadnego.
+fn descriptors(process: &Path) -> BTreeSet<String> {
+    let Ok(descriptors) = std::fs::read_dir(process.join("fd")) else {
+        return BTreeSet::new();
+    };
+    descriptors
+        .flatten()
+        .filter_map(|descriptor| std::fs::read_link(descriptor.path()).ok())
+        .filter_map(|target| socket_inode(&target.to_string_lossy()).map(str::to_owned))
+        .collect()
 }
 
 /// Rodzic procesu z jego `stat`: czwarte pole, liczone za nawiasem nazwy (nazwa może mieć spacje
@@ -259,21 +296,8 @@ fn sockets(proc: &Path) -> Result<BTreeSet<String>, ReadyError> {
         if !is_pid(&process.file_name().to_string_lossy()) {
             continue;
         }
-
         // Proces mógł zniknąć, a deskryptorów cudzego nie widać: takie się pomija.
-        let Ok(descriptors) = std::fs::read_dir(process.path().join("fd")) else {
-            continue;
-        };
-
-        for descriptor in descriptors.flatten() {
-            let Ok(target) = std::fs::read_link(descriptor.path()) else {
-                continue;
-            };
-
-            if let Some(inode) = socket_inode(&target.to_string_lossy()) {
-                ours.insert(inode.to_owned());
-            }
-        }
+        ours.extend(descriptors(&process.path()));
     }
 
     Ok(ours)
@@ -408,7 +432,11 @@ mod tests {
     fn the_probe_refuses_the_port_of_the_system() {
         let proc = tempfile::tempdir().unwrap();
         assert!(matches!(
-            ready(proc.path(), 0, 1),
+            ready(proc.path(), 0, 791, 1),
+            Err(ReadyError::SystemPort)
+        ));
+        assert!(matches!(
+            ready(proc.path(), 8790, 0, 1),
             Err(ReadyError::SystemPort)
         ));
     }
@@ -464,7 +492,7 @@ mod tests {
     }
 
     /// Proces `pid` w atrapie `proc` z rodzicem `parent` i argumentami `arguments`, z programem
-    /// `/usr/bin/aura-cell` i gniazdem 4242 jako stdin.
+    /// `/usr/bin/aura-cell`, gniazdem sterującym 999 jako stdin i gniazdem 4242 jako fd 3.
     fn process(proc: &Path, pid: &str, name: &str, parent: u32, arguments: &[&str]) {
         program(
             proc,
@@ -477,7 +505,7 @@ mod tests {
         );
     }
 
-    /// Jak [`process`], z programem `exe` i stdin `stdin`.
+    /// Jak [`process`], z programem `exe` i deskryptorem `held` jako fd 3.
     fn program(
         proc: &Path,
         pid: &str,
@@ -485,12 +513,13 @@ mod tests {
         parent: u32,
         arguments: &[&str],
         exe: &str,
-        stdin: &str,
+        held: &str,
     ) {
         let dir = proc.join(pid);
         fs::create_dir_all(dir.join("fd")).unwrap();
         symlink(exe, dir.join("exe")).unwrap();
-        symlink(stdin, dir.join("fd/0")).unwrap();
+        symlink("socket:[999]", dir.join("fd/0")).unwrap();
+        symlink(held, dir.join("fd/3")).unwrap();
         fs::write(
             dir.join("stat"),
             format!("{pid} ({name}) S {parent} {pid} {pid} 0 -1 4194560 0 0\n"),
@@ -501,8 +530,12 @@ mod tests {
         fs::write(dir.join("cmdline"), cmdline).unwrap();
     }
 
+    fn no_child(outcome: Result<(), ReadyError>, want: &str) -> bool {
+        matches!(outcome, Err(ReadyError::NoChild { role, supervisor: 1 }) if role == want)
+    }
+
     #[test]
-    fn the_worker_is_the_child_of_the_supervisor_that_serves() {
+    fn a_child_is_the_child_of_the_supervisor_in_its_role_on_its_port() {
         let proc = proc(&[], None, &[]);
         let listening = BTreeSet::from(["4242".to_owned(), "4243".to_owned()]);
         process(proc.path(), "1", "aura-cell", 0, &["/usr/bin/aura-cell"]);
@@ -513,10 +546,10 @@ mod tests {
             0,
             &["/usr/bin/aura-cell", "ready"],
         );
-        // Nadzorca i sonda to też aura-cell, ale żaden nie jest częścią roboczą.
-        assert!(matches!(
-            worker(proc.path(), 1, &listening),
-            Err(ReadyError::NoWorker(1))
+        // Nadzorca i sonda to też aura-cell, ale żaden nie jest dzieckiem.
+        assert!(no_child(
+            child(proc.path(), 1, "serve", &listening),
+            "serve"
         ));
 
         // `serve` pod innym rodzicem, z dodatkowym argumentem albo innym słowem się nie liczy.
@@ -548,12 +581,12 @@ mod tests {
             2,
             &["serve", "/usr/bin/aura-cell"],
         );
-        assert!(matches!(
-            worker(proc.path(), 1, &listening),
-            Err(ReadyError::NoWorker(1))
+        assert!(no_child(
+            child(proc.path(), 1, "serve", &listening),
+            "serve"
         ));
 
-        // `serve` innego programu albo bez nasłuchującego gniazda na porcie jako stdin się nie liczy.
+        // `serve` innego programu albo bez nasłuchującego gniazda swojego portu się nie liczy.
         let serve = ["/usr/bin/aura-cell", "serve"];
         program(
             proc.path(),
@@ -582,9 +615,9 @@ mod tests {
             "/usr/bin/aura-cell",
             "/dev/null",
         );
-        assert!(matches!(
-            worker(proc.path(), 1, &listening),
-            Err(ReadyError::NoWorker(1))
+        assert!(no_child(
+            child(proc.path(), 1, "serve", &listening),
+            "serve"
         ));
 
         program(
@@ -596,22 +629,97 @@ mod tests {
             "/usr/bin/aura-cell",
             "socket:[4243]",
         );
-        worker(proc.path(), 1, &listening).unwrap();
+        child(proc.path(), 1, "serve", &listening).unwrap();
         assert!(matches!(
-            worker(proc.path(), 2, &listening),
-            Err(ReadyError::NoWorker(2))
+            child(proc.path(), 2, "serve", &listening),
+            Err(ReadyError::NoChild {
+                role: "serve",
+                supervisor: 2
+            })
         ));
+        // `serve` nie jest strażnikiem.
+        assert!(no_child(
+            child(proc.path(), 1, "guard", &listening),
+            "guard"
+        ));
+        process(
+            proc.path(),
+            "49",
+            "aura-cell",
+            1,
+            &["/usr/bin/aura-cell", "guard"],
+        );
+        child(proc.path(), 1, "guard", &listening).unwrap();
     }
 
-    /// Port w procesie komórki bez części roboczej to NotReady, zanim sonda w ogóle zapyta port.
+    /// Komórka jest gotowa dopiero, gdy nadzorca trzyma oba porty, a oboje dzieci żyją; sonda
+    /// sprawdza to, zanim w ogóle zapyta port.
     #[test]
-    fn a_port_held_without_a_worker_is_not_ready() {
-        let proc = proc(&[line("00000000:2256", LISTEN, "4242")], None, &[]);
-        // Nadzorca trzyma gniazdo jako swoje fd 0, jak w atrapie każdego procesu.
-        process(proc.path(), "1", "aura-cell", 0, &["/usr/bin/aura-cell"]);
+    fn a_cell_is_not_ready_without_its_ports_at_the_supervisor_and_both_children() {
+        let tcp = [
+            line("00000000:2256", LISTEN, "4242"),
+            line("00000000:0317", LISTEN, "5353"),
+        ];
+        let ready = |processes: &[(&str, u32, &[&str], &[&str])]| {
+            let proc = proc(&tcp, None, &[]);
+            for (pid, parent, arguments, held) in processes {
+                let dir = proc.path().join(pid);
+                fs::create_dir_all(dir.join("fd")).unwrap();
+                symlink("/usr/bin/aura-cell", dir.join("exe")).unwrap();
+                for (n, target) in held.iter().enumerate() {
+                    symlink(target, dir.join("fd").join(n.to_string())).unwrap();
+                }
+                fs::write(
+                    dir.join("stat"),
+                    format!("{pid} (aura-cell) S {parent} {pid} {pid} 0\n"),
+                )
+                .unwrap();
+                fs::write(dir.join("cmdline"), format!("{}\0", arguments.join("\0"))).unwrap();
+            }
+            super::ready(proc.path(), 8790, 791, 1)
+        };
+        let supervisor = (
+            "1",
+            0,
+            &["/usr/bin/aura-cell"][..],
+            &["socket:[4242]", "socket:[5353]"][..],
+        );
+        let serve = (
+            "2",
+            1,
+            &["/usr/bin/aura-cell", "serve"][..],
+            &["socket:[4242]"][..],
+        );
+        let guard = (
+            "3",
+            1,
+            &["/usr/bin/aura-cell", "guard"][..],
+            &["socket:[5353]"][..],
+        );
+
+        // Port strażnika u dziecka, ale nie u nadzorcy: dziecko z portem padnie i port zniknie.
+        let lone = ("1", 0, &["/usr/bin/aura-cell"][..], &["socket:[4242]"][..]);
         assert!(matches!(
-            ready(proc.path(), 8790, 1),
-            Err(ReadyError::NoWorker(1))
+            ready(&[lone, serve, guard]),
+            Err(ReadyError::NotHeld {
+                supervisor: 1,
+                port: 791
+            })
+        ));
+        assert!(no_child(ready(&[supervisor, guard]), "serve"));
+        assert!(no_child(ready(&[supervisor, serve]), "guard"));
+        // Strażnik na porcie `serve` nie jest strażnikiem.
+        let astray = (
+            "3",
+            1,
+            &["/usr/bin/aura-cell", "guard"][..],
+            &["socket:[4242]"][..],
+        );
+        assert!(no_child(ready(&[supervisor, serve, astray]), "guard"));
+        // Wszystko na miejscu: dalej idzie już pytanie portu, a tu nikt nie odpowiada.
+        assert!(matches!(
+            ready(&[supervisor, serve, guard]),
+            Err(ReadyError::Silent(_))
         ));
     }
 

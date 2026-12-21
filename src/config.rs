@@ -12,7 +12,14 @@
 //! - `AURA_CELL_PORT`: port komórki, domyślnie [`crate::PORT`]; operator go nie ustawia, ustawiają
 //!   go testy, które uruchamiają nadzorcę obok siebie. `0` to port od systemu: nadzorca zgłasza
 //!   związany port w wierszu `holding the port` i podaje go częściom roboczym, a sonda odmawia,
-//!   bo musi znać port ([`crate::ready::ReadyError::SystemPort`]).
+//!   bo musi znać port ([`crate::ready::ReadyError::SystemPort`]);
+//! - `AURA_CELL_GUARD_PORT`: port strażnika, domyślnie [`crate::GUARD_PORT`]; tak samo tylko
+//!   w testach, `0` to port od systemu.
+//!
+//! Dzieci nadzorcy dostają środowisko jawną listą ([`serve_environment`], [`guard_environment`]):
+//! `serve` same `AURA_CELL_*`, strażnik swoje koperty i najem.
+
+use std::ffi::{OsStr, OsString};
 
 use thiserror::Error;
 
@@ -41,22 +48,97 @@ pub enum ConfigError {
     NoLease,
     #[error("AURA_CELL_LEASE: {0}")]
     Lease(#[from] LeaseError),
-    #[error("AURA_CELL_PORT is {0:?}; it is a port from 1 to 65535 in decimal, 0 or unset")]
-    Port(String),
+    #[error("{variable} is {value:?}; it is a port from 1 to 65535 in decimal, 0 or unset")]
+    Port {
+        variable: &'static str,
+        value: String,
+    },
+    #[error("{0} is set by the cell, not by its operator")]
+    SetByTheCell(&'static str),
 }
 
 /// Czyta port komórki przez `lookup`; `0` to port od systemu.
 pub fn port(lookup: impl Fn(&str) -> Option<String>) -> Result<u16, ConfigError> {
-    let Some(text) = lookup("AURA_CELL_PORT") else {
-        return Ok(crate::PORT);
+    port_of(&lookup, "AURA_CELL_PORT", crate::PORT)
+}
+
+/// Czyta port strażnika przez `lookup`; `0` to port od systemu.
+pub fn guard_port(lookup: impl Fn(&str) -> Option<String>) -> Result<u16, ConfigError> {
+    port_of(&lookup, "AURA_CELL_GUARD_PORT", crate::GUARD_PORT)
+}
+
+fn port_of(
+    lookup: &impl Fn(&str) -> Option<String>,
+    variable: &'static str,
+    default: u16,
+) -> Result<u16, ConfigError> {
+    let Some(value) = lookup(variable) else {
+        return Ok(default);
     };
 
-    match text.parse::<u16>() {
-        Ok(0) if text == "0" => Ok(0),
+    match value.parse::<u16>() {
+        Ok(0) if value == "0" => Ok(0),
         // Bez zera wiodącego i znaku.
-        Ok(port) if !text.starts_with(['0', '+']) => Ok(port),
-        _ => Err(ConfigError::Port(text)),
+        Ok(port) if !value.starts_with(['0', '+']) => Ok(port),
+        _ => Err(ConfigError::Port { variable, value }),
     }
+}
+
+/// Przedrostki kopert strażnika: te same, które obejmuje skrót jego jawnej konfiguracji (FW-306).
+pub const GUARD_PREFIXES: [&str; 3] = ["AURA_GUARD_", "KOREA_SERVER_", "KOREA_CALLER_"];
+
+/// Adres, pod którym strażnik słucha w podzie: ustawia go komórka, więc wchodzi do skrótu
+/// konfiguracji strażnika jako `[::]:<port strażnika>`.
+pub const GUARD_LISTEN: &str = "KOREA_SERVER_LISTEN";
+
+fn named(name: &OsStr, test: impl Fn(&str) -> bool) -> bool {
+    name.to_str().is_some_and(test)
+}
+
+/// Środowisko `serve` ze środowiska nadzorcy `variables`: każda zmienna `AURA_CELL_*` poza portami,
+/// i `AURA_CELL_PORT` równe portowi `port`, który nadzorca związał.
+pub fn serve_environment(
+    variables: impl IntoIterator<Item = (OsString, OsString)>,
+    port: u16,
+) -> Vec<(OsString, OsString)> {
+    let mut environment: Vec<_> = variables
+        .into_iter()
+        .filter(|(name, _)| {
+            named(name, |name| {
+                name.starts_with("AURA_CELL_")
+                    && name != "AURA_CELL_PORT"
+                    && name != "AURA_CELL_GUARD_PORT"
+            })
+        })
+        .collect();
+    environment.push(("AURA_CELL_PORT".into(), port.to_string().into()));
+    environment
+}
+
+/// Środowisko strażnika ze środowiska nadzorcy `variables`: każda zmienna z przedrostkiem
+/// [`GUARD_PREFIXES`] i `AURA_CELL_LEASE`; nadzorca dokłada [`guard_listen`], gdy związał port.
+/// Operator, który sam ustawia [`GUARD_LISTEN`], to błąd: adres strażnika zna tylko komórka.
+pub fn guard_environment(
+    variables: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<Vec<(OsString, OsString)>, ConfigError> {
+    let mut environment = Vec::new();
+    for (name, value) in variables {
+        if named(&name, |name| name == GUARD_LISTEN) {
+            return Err(ConfigError::SetByTheCell(GUARD_LISTEN));
+        }
+        if named(&name, |name| {
+            name == "AURA_CELL_LEASE"
+                || GUARD_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+        }) {
+            environment.push((name, value));
+        }
+    }
+    Ok(environment)
+}
+
+/// [`GUARD_LISTEN`] strażnika na porcie `port`.
+pub fn guard_listen(port: u16) -> (OsString, OsString) {
+    (GUARD_LISTEN.into(), format!("[::]:{port}").into())
 }
 
 /// Czyta najem komórki przez `lookup`.
@@ -103,29 +185,108 @@ mod tests {
     }
 
     /// Port jest liczbą od 1 bez zer wiodących albo `0` (od systemu); bez zmiennej to port
-    /// komórki.
+    /// komórki albo strażnika, każdy ze swojej zmiennej.
     #[test]
     fn the_port_is_the_port_of_the_cell_or_a_number() {
-        let lookup = |value: Option<&'static str>| {
-            move |name: &str| {
-                (name == "AURA_CELL_PORT")
-                    .then(|| value.map(str::to_owned))
-                    .flatten()
+        type Read = fn(&dyn Fn(&str) -> Option<String>) -> Result<u16, ConfigError>;
+        let ports: [(&str, Read, u16); 2] = [
+            ("AURA_CELL_PORT", |lookup| port(lookup), crate::PORT),
+            (
+                "AURA_CELL_GUARD_PORT",
+                |lookup| guard_port(lookup),
+                crate::GUARD_PORT,
+            ),
+        ];
+        for (variable, read, default) in ports {
+            let lookup = |value: Option<&'static str>| {
+                move |name: &str| {
+                    (name == variable)
+                        .then(|| value.map(str::to_owned))
+                        .flatten()
+                }
+            };
+            assert_eq!(read(&lookup(None)), Ok(default));
+            assert_eq!(read(&lookup(Some("0"))), Ok(0));
+            assert_eq!(read(&lookup(Some("1"))), Ok(1));
+            assert_eq!(read(&lookup(Some("65535"))), Ok(65535));
+            for bad in [
+                "", "00", "+0", "08790", "+8790", "65536", "-1", " 8790", "8790 ", "x",
+            ] {
+                assert_eq!(
+                    read(&lookup(Some(bad))),
+                    Err(ConfigError::Port {
+                        variable: if variable == "AURA_CELL_PORT" {
+                            "AURA_CELL_PORT"
+                        } else {
+                            "AURA_CELL_GUARD_PORT"
+                        },
+                        value: bad.to_owned()
+                    }),
+                    "{variable}={bad:?}"
+                );
             }
-        };
-        assert_eq!(port(lookup(None)), Ok(crate::PORT));
-        assert_eq!(port(lookup(Some("0"))), Ok(0));
-        assert_eq!(port(lookup(Some("1"))), Ok(1));
-        assert_eq!(port(lookup(Some("65535"))), Ok(65535));
-        for bad in [
-            "", "00", "+0", "08790", "+8790", "65536", "-1", " 8790", "8790 ", "x",
-        ] {
-            assert_eq!(
-                port(lookup(Some(bad))),
-                Err(ConfigError::Port(bad.to_owned())),
-                "{bad:?}"
-            );
         }
+    }
+
+    fn pairs(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        pairs
+            .iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+            .collect()
+    }
+
+    /// Nadzorca dzieli środowisko jawnie: `serve` nie widzi kopert strażnika ani zmiennych spoza
+    /// komórki, a strażnik nie widzi ustawień `serve` (M1 przeglądu planu S4).
+    #[test]
+    fn each_child_gets_only_its_own_variables() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let mut supervisor = pairs(&[
+            ("AURA_CELL_DEV", "1"),
+            ("AURA_CELL_LEASE", "lease"),
+            ("AURA_CELL_PORT", "0"),
+            ("AURA_CELL_GUARD_PORT", "0"),
+            ("AURA_GUARD_STATE_KEY", "secret"),
+            ("AURA_GUARD_SERVICE", "{}"),
+            ("KOREA_SERVER_LOG", "info"),
+            ("KOREA_CALLER_GUARD_TOKEN_FILE", "/run/token"),
+            ("KOREA_OTHER", "x"),
+            ("PATH", "/bin"),
+            ("HOME", "/root"),
+        ]);
+        supervisor.push((
+            OsString::from_vec(vec![0xff, b'A']),
+            OsString::from("not UTF-8"),
+        ));
+
+        assert_eq!(
+            serve_environment(supervisor.clone(), 8790),
+            pairs(&[
+                ("AURA_CELL_DEV", "1"),
+                ("AURA_CELL_LEASE", "lease"),
+                ("AURA_CELL_PORT", "8790"),
+            ])
+        );
+        assert_eq!(
+            guard_environment(supervisor.clone()).unwrap(),
+            pairs(&[
+                ("AURA_CELL_LEASE", "lease"),
+                ("AURA_GUARD_STATE_KEY", "secret"),
+                ("AURA_GUARD_SERVICE", "{}"),
+                ("KOREA_SERVER_LOG", "info"),
+                ("KOREA_CALLER_GUARD_TOKEN_FILE", "/run/token"),
+            ])
+        );
+        assert_eq!(
+            guard_listen(791),
+            ("KOREA_SERVER_LISTEN".into(), "[::]:791".into())
+        );
+
+        supervisor.extend(pairs(&[("KOREA_SERVER_LISTEN", "[::]:1")]));
+        assert_eq!(
+            guard_environment(supervisor),
+            Err(ConfigError::SetByTheCell("KOREA_SERVER_LISTEN"))
+        );
     }
 
     /// Najem jest wymagany i ma jedyną formę.

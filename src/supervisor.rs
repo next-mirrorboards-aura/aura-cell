@@ -1,38 +1,50 @@
-//! Nadzorca gniazda komórki: `aura-cell` bez argumentów.
+//! Nadzorca komórki: `aura-cell` bez argumentów (tylko Linux).
 //!
-//! Proces najemcy dzieli sieć poda. Gdy komórka pada, port [`crate::PORT`] jest wolny, aż kubelet
-//! ją podniesie, i najemca może go zająć i odpowiadać jako aura-cell. Nadzorca wiąże więc port
-//! sam ([`crate::server::bind`]) i trzyma go przez całe życie kontenera, a raporty podaje część
-//! robocza (`aura-cell serve`), ten sam plik wykonywalny, który dostaje gniazdo jako stdin
-//! ([`crate::server::inherited`]). Nadzorca nie obsługuje żadnego połączenia i poza deskryptorem
-//! gniazda i `waitpid` nie ma z częścią roboczą żadnego kanału (gniazdo unix w przestrzeni sieci
-//! poda widziałby najemca).
+//! Proces najemcy dzieli sieć poda. Gdy dziecko komórki pada, a jego port byłby wolny, najemca
+//! mógłby go zająć i odpowiadać jako komórka albo jako strażnik. Nadzorca wiąże więc oba porty
+//! sam ([`crate::server::bind`]) i trzyma je przez całe życie kontenera. Dzieci to ten sam plik
+//! wykonywalny: `aura-cell serve` (raporty i sekrety) i `aura-cell guard` (strażnik). Nadzorca
+//! nie obsługuje żadnego połączenia i nie czyta łącza dzieci.
 //!
-//! Część robocza, która się skończy, wraca po przerwie [`Backoff`]: od 100 ms, dwa razy dłuższej
-//! z każdą szybką awarią, najwyżej 5 s, i znów 100 ms po minucie pracy. Połączenie, które przyjdzie
-//! w przerwie, czeka w kolejce gniazda na nową część roboczą. SIGTERM i SIGINT nadzorca przekazuje
-//! części roboczej, czeka na nią najwyżej [`STOP_TIMEOUT`], potem ją zabija i kończy się. Jako
-//! PID 1 kontenera zbiera każde dziecko, które się skończy (także osierocone).
+//! Każde dziecko dostaje jako fd 0 swój koniec gniazda sterującego ([`crate::control`]), a przez
+//! nie swój listener i swój koniec łącza `serve` ↔ strażnik. Łącze jest jedno na parę dzieci
+//! (generacja): przy starcie dziecka nadzorca zakłada nową parę, daje jeden koniec nowemu
+//! dziecku, a drugi działającemu rodzeństwu ([`Control::Relink`]); gdy rodzeństwo nie działa,
+//! drugi koniec zamyka, więc nowe dziecko widzi od razu koniec łącza. Nadzorca nie trzyma
+//! żadnego końca łącza: śmierć jednego dziecka to od razu koniec pliku u drugiego.
+//!
+//! Dziecko dostaje środowisko jawną listą ([`Child::environment`]), bez dziedziczenia
+//! środowiska nadzorcy. Dziecko, które się skończy (albo nie da się go wystartować lub sterować),
+//! wraca po przerwie swojego [`Backoff`]: od 100 ms, dwa razy dłuższej z każdą szybką awarią,
+//! najwyżej 5 s, i znów 100 ms po minucie pracy. Drugiego dziecka ani portów restart nie rusza.
+//! Połączenie, które przyjdzie w przerwie, czeka w kolejce gniazda na nowe dziecko.
+//!
+//! SIGTERM i SIGINT: najpierw `serve` (żadnej nowej dostawy sekretów), potem strażnik, każde
+//! SIGTERM, a po [`STOP_TIMEOUT`] SIGKILL. Jako PID 1 kontenera nadzorca zbiera każde dziecko,
+//! które się skończy (także osierocone).
 
+use std::ffi::OsString;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, WaitOptions, WaitStatus};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal as Signals, SignalKind, signal};
 
-/// Najkrótsza przerwa przed nową częścią roboczą.
+use crate::control::{self, Control};
+
+/// Najkrótsza przerwa przed nowym dzieckiem.
 pub const BACKOFF_MIN: Duration = Duration::from_millis(100);
-/// Najdłuższa przerwa przed nową częścią roboczą.
+/// Najdłuższa przerwa przed nowym dzieckiem.
 pub const BACKOFF_MAX: Duration = Duration::from_secs(5);
-/// Praca części roboczej, po której przerwa wraca do [`BACKOFF_MIN`].
+/// Praca dziecka, po której przerwa wraca do [`BACKOFF_MIN`].
 pub const BACKOFF_RESET: Duration = Duration::from_secs(60);
-/// Najdłuższe czekanie na część roboczą po SIGTERM, zanim nadzorca ją zabije.
+/// Najdłuższe czekanie na dziecko po SIGTERM, zanim nadzorca je zabije.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Przerwy przed kolejnymi częściami roboczymi.
+/// Przerwy przed kolejnymi startami jednego dziecka.
 #[derive(Debug)]
 pub struct Backoff {
     next: Duration,
@@ -45,7 +57,7 @@ impl Default for Backoff {
 }
 
 impl Backoff {
-    /// Przerwa po części roboczej, która pracowała `ran`.
+    /// Przerwa po dziecku, które pracowało `ran`.
     pub fn after(&mut self, ran: Duration) -> Duration {
         if ran >= BACKOFF_RESET {
             self.next = BACKOFF_MIN;
@@ -57,122 +69,272 @@ impl Backoff {
     }
 }
 
-/// Nadzoruje części robocze `program serve` na gnieździe `socket`, aż przyjdzie SIGTERM albo
-/// SIGINT. Musi iść w środowisku tokio z sygnałami. Port części roboczych to port gniazda.
-pub async fn supervise(socket: OwnedFd, program: PathBuf) -> io::Result<()> {
-    let port = crate::server::bound_port(&socket)?;
-    // Sygnały rejestruje przed pierwszą częścią roboczą: SIGCHLD jej końca nie może przepaść.
+/// Dziecko nadzorcy: program z argumentami, jawne środowisko i port, który nadzorca dla niego
+/// trzyma.
+#[derive(Debug)]
+pub struct Child {
+    /// Nazwa w dzienniku: `serve` albo `guard`.
+    pub role: &'static str,
+    pub program: PathBuf,
+    pub arguments: Vec<OsString>,
+    /// Całe środowisko dziecka; nic poza tą listą nie przechodzi.
+    pub environment: Vec<(OsString, OsString)>,
+    /// Nasłuchujące gniazdo dziecka.
+    pub listener: OwnedFd,
+}
+
+/// Dziecko i jego stan.
+#[derive(Debug)]
+struct Slot {
+    child: Child,
+    backoff: Backoff,
+    restarts: u64,
+    state: State,
+}
+
+#[derive(Debug)]
+enum State {
+    Running {
+        pid: Pid,
+        control: OwnedFd,
+        started: Instant,
+    },
+    Waiting {
+        until: tokio::time::Instant,
+    },
+}
+
+impl Slot {
+    fn new(child: Child) -> Slot {
+        Slot {
+            child,
+            backoff: Backoff::default(),
+            restarts: 0,
+            state: State::Waiting {
+                until: tokio::time::Instant::now(),
+            },
+        }
+    }
+
+    fn pid(&self) -> Option<Pid> {
+        match self.state {
+            State::Running { pid, .. } => Some(pid),
+            State::Waiting { .. } => None,
+        }
+    }
+
+    /// Uruchamia dziecko z końcem łącza `link` generacji `generation`. Dziecko, którego nie da się
+    /// wystartować ani sterować, idzie w przerwę, jak to, które się skończyło.
+    fn start(&mut self, generation: u64, link: OwnedFd) {
+        match spawn(&self.child, generation, link) {
+            Ok((pid, control)) => {
+                tracing::info!(
+                    role = self.child.role,
+                    pid = pid.as_raw_nonzero().get(),
+                    generation,
+                    "child started"
+                );
+                self.state = State::Running {
+                    pid,
+                    control,
+                    started: Instant::now(),
+                };
+            }
+            Err(error) => {
+                tracing::error!(role = self.child.role, %error, "the child did not start");
+                self.pause(Duration::ZERO);
+            }
+        }
+    }
+
+    /// Przerwa po dziecku, które pracowało `ran`.
+    fn pause(&mut self, ran: Duration) {
+        self.restarts += 1;
+        let pause = self.backoff.after(ran);
+        tracing::error!(
+            role = self.child.role,
+            restarts = self.restarts,
+            pause_ms = pause.as_millis() as u64,
+            "the child comes back"
+        );
+        self.state = State::Waiting {
+            until: tokio::time::Instant::now() + pause,
+        };
+    }
+
+    /// Daje działającemu dziecku nowy koniec łącza. Dziecko, które go nie przyjmie (nie czyta
+    /// gniazda sterującego), nadzorca zabija: wróci po przerwie z nowym łączem.
+    fn relink(&mut self, generation: u64, link: OwnedFd) {
+        let State::Running { pid, control, .. } = &self.state else {
+            return;
+        };
+        if let Err(error) = control::send(control, Control::Relink { generation, link }) {
+            tracing::error!(role = self.child.role, %error, "the child takes no new link; killing it");
+            let _ = rustix::process::kill_process(*pid, Signal::KILL);
+        }
+    }
+
+    /// Dziecko `pid` się skończyło ze stanem `status`: przerwa. `false`, gdy to nie to dziecko.
+    fn ended(&mut self, pid: Pid, status: WaitStatus) -> bool {
+        let State::Running {
+            pid: running,
+            started,
+            ..
+        } = self.state
+        else {
+            return false;
+        };
+        if running != pid {
+            return false;
+        }
+        tracing::error!(role = self.child.role, ?status, "the child ended");
+        self.pause(started.elapsed());
+        true
+    }
+}
+
+/// Nadzoruje dzieci `serve` i `guard`, aż przyjdzie SIGTERM albo SIGINT. Musi iść w środowisku
+/// tokio z sygnałami.
+pub async fn supervise(serve: Child, guard: Child) -> io::Result<()> {
+    // Sygnały rejestruje przed pierwszym dzieckiem: SIGCHLD jego końca nie może przepaść.
     let mut children = signal(SignalKind::child())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
 
-    let mut backoff = Backoff::default();
-    let mut restarts = 0u64;
+    let mut slots = [Slot::new(serve), Slot::new(guard)];
+    let mut generation = 0u64;
+
+    // Pierwsza para: oboje dzieci z jednym łączem.
+    generation += 1;
+    let (first, second) = control::pair()?;
+    slots[0].start(generation, first);
+    slots[1].start(generation, second);
+
     loop {
-        let started = Instant::now();
-        // Część robocza, która nie wystartowała (np. brak procesów albo pamięci na fork), to też
-        // koniec części roboczej: nadzorca wraca do niej po przerwie i nie oddaje portu.
-        match start(&socket, &program, port).and_then(|worker| pid_of(&worker)) {
-            Ok(pid) => {
-                tracing::info!(pid = pid.as_raw_nonzero().get(), "worker started");
-                let status = loop {
-                    tokio::select! {
-                        _ = children.recv() => {
-                            if let Some(status) = reap(Some(pid))? {
-                                break status;
-                            }
+        let wake = slots
+            .iter()
+            .filter_map(|slot| match slot.state {
+                State::Waiting { until } => Some(until),
+                State::Running { .. } => None,
+            })
+            .min();
+        tokio::select! {
+            _ = children.recv() => {
+                for (pid, status) in reap()? {
+                    for slot in &mut slots {
+                        if slot.ended(pid, status) {
+                            break;
                         }
-                        _ = terminate.recv() => return stop(pid, &mut children).await,
-                        _ = interrupt.recv() => return stop(pid, &mut children).await,
                     }
-                };
-                tracing::error!(?status, "the worker ended");
-            }
-            Err(error) => tracing::error!(%error, "the worker did not start"),
-        }
-
-        restarts += 1;
-        let pause = backoff.after(started.elapsed());
-        tracing::error!(
-            restarts,
-            pause_ms = pause.as_millis() as u64,
-            "the worker comes back"
-        );
-
-        let sleep = tokio::time::sleep(pause);
-        tokio::pin!(sleep);
-        loop {
-            tokio::select! {
-                () = &mut sleep => break,
-                _ = children.recv() => {
-                    reap(None)?;
                 }
-                _ = terminate.recv() => return Ok(()),
-                _ = interrupt.recv() => return Ok(()),
             }
+            () = tokio::time::sleep_until(wake.unwrap_or_else(tokio::time::Instant::now)), if wake.is_some() => {
+                let now = tokio::time::Instant::now();
+                for index in 0..slots.len() {
+                    if matches!(slots[index].state, State::Waiting { until } if until <= now) {
+                        generation += 1;
+                        // Para łącza: nowy koniec dla dziecka, drugi dla rodzeństwa albo zamknięty.
+                        let (own, other) = match control::pair() {
+                            Ok(pair) => pair,
+                            Err(error) => {
+                                tracing::error!(%error, "no link for the child");
+                                slots[index].pause(Duration::ZERO);
+                                continue;
+                            }
+                        };
+                        slots[index].start(generation, own);
+                        if slots[index].pid().is_some() {
+                            slots[1 - index].relink(generation, other);
+                        }
+                    }
+                }
+            }
+            _ = terminate.recv() => return stop(&mut slots, &mut children).await,
+            _ = interrupt.recv() => return stop(&mut slots, &mut children).await,
         }
     }
 }
 
-/// Część robocza na gnieździe `socket`: `program serve` z gniazdem jako stdin i z
-/// `AURA_CELL_PORT` równym portowi `port`, który gniazdo ma (także gdy nadzorca dostał `0`).
+/// Dziecko `child` z gniazdem sterującym jako stdin i jawnym środowiskiem, potem
+/// [`Control::Start`] z jego listenerem i końcem łącza `link`. Daje pid i koniec sterujący
+/// nadzorcy.
 ///
-/// Nasłuchujące gniazdo przychodzi jako fd 0, jak w inetd w trybie `wait`: std bez `pre_exec`
-/// (`unsafe`) przekazuje dziecku tylko deskryptory 0–2, a pozostałe mają `CLOEXEC`. `serve` przyjmuje
-/// je tylko jako nasłuchujące gniazdo strumieniowe TCP na porcie komórki
-/// ([`crate::server::inherited`]) i nigdy nie wiąże portu sama.
-fn start(socket: &OwnedFd, program: &PathBuf, port: u16) -> io::Result<Child> {
-    Command::new(program)
-        .arg("serve")
-        .env("AURA_CELL_PORT", port.to_string())
-        .stdin(Stdio::from(socket.try_clone()?))
-        .spawn()
-}
-
-fn pid_of(child: &Child) -> io::Result<Pid> {
-    i32::try_from(child.id())
+/// Gniazdo sterujące przychodzi jako fd 0: std bez `pre_exec` (`unsafe`) przekazuje dziecku tylko
+/// deskryptory 0–2, a pozostałe mają `CLOEXEC`. Listener i łącze idą już przez gniazdo sterujące.
+fn spawn(child: &Child, generation: u64, link: OwnedFd) -> io::Result<(Pid, OwnedFd)> {
+    let (control, own) = control::pair()?;
+    let process = Command::new(&child.program)
+        .args(&child.arguments)
+        .env_clear()
+        .envs(child.environment.iter().map(|(name, value)| (name, value)))
+        .stdin(Stdio::from(own))
+        .spawn()?;
+    let pid = i32::try_from(process.id())
         .ok()
         .and_then(Pid::from_raw)
-        .ok_or_else(|| io::Error::other("a child without a pid"))
+        .ok_or_else(|| io::Error::other("a child without a pid"))?;
+
+    let start = Control::Start {
+        generation,
+        listener: child.listener.try_clone()?,
+        link,
+    };
+    if let Err(error) = control::send(&control, start) {
+        // Dziecko bez listenera nic nie zrobi: zabite, zbierze je `reap`.
+        let _ = rustix::process::kill_process(pid, Signal::KILL);
+        return Err(error);
+    }
+
+    Ok((pid, control))
 }
 
-/// Zbiera każde dziecko, które się skończyło, i daje stan części roboczej `worker`, gdy to ona.
-fn reap(worker: Option<Pid>) -> io::Result<Option<WaitStatus>> {
-    let mut ended = None;
+/// Zbiera każde dziecko, które się skończyło.
+fn reap() -> io::Result<Vec<(Pid, WaitStatus)>> {
+    let mut ended = Vec::new();
     loop {
         match rustix::process::wait(WaitOptions::NOHANG) {
-            Ok(Some((pid, status))) if Some(pid) == worker => ended = Some(status),
-            Ok(Some(_)) => {}
-            Ok(None) => return Ok(ended),
-            Err(rustix::io::Errno::CHILD) => return Ok(ended),
+            Ok(Some(pair)) => ended.push(pair),
+            Ok(None) | Err(rustix::io::Errno::CHILD) => return Ok(ended),
             Err(error) => return Err(error.into()),
         }
     }
 }
 
-/// Kończy część roboczą `worker`: SIGTERM, a po [`STOP_TIMEOUT`] SIGKILL.
-async fn stop(worker: Pid, children: &mut tokio::signal::unix::Signal) -> io::Result<()> {
+/// Kończy dzieci po kolei: `serve`, potem strażnik; każde SIGTERM, a po [`STOP_TIMEOUT`] SIGKILL.
+async fn stop(slots: &mut [Slot; 2], children: &mut Signals) -> io::Result<()> {
     tracing::info!("stopping");
-    let _ = rustix::process::kill_process(worker, Signal::TERM);
-
-    let deadline = tokio::time::sleep(STOP_TIMEOUT);
-    tokio::pin!(deadline);
-    loop {
-        if reap(Some(worker))?.is_some() {
-            return Ok(());
+    // Dziecko zebrane w czasie zatrzymywania poprzedniego nie dostaje już sygnału: jego pid mógł
+    // przejść na inny proces.
+    let mut gone = Vec::new();
+    for slot in slots.iter_mut() {
+        let Some(pid) = slot.pid() else {
+            continue;
+        };
+        gone.extend(reap()?.into_iter().map(|(ended, _)| ended));
+        if gone.contains(&pid) {
+            continue;
         }
-        tokio::select! {
-            _ = children.recv() => {}
-            () = &mut deadline => {
-                tracing::error!("the worker did not stop; killing it");
-                let _ = rustix::process::kill_process(worker, Signal::KILL);
-                while reap(Some(worker))?.is_none() {
-                    children.recv().await;
+        let _ = rustix::process::kill_process(pid, Signal::TERM);
+        let deadline = tokio::time::sleep(STOP_TIMEOUT);
+        tokio::pin!(deadline);
+        let mut killed = false;
+        loop {
+            gone.extend(reap()?.into_iter().map(|(ended, _)| ended));
+            if gone.contains(&pid) {
+                break;
+            }
+            tokio::select! {
+                _ = children.recv() => {}
+                () = &mut deadline, if !killed => {
+                    tracing::error!(role = slot.child.role, "the child did not stop; killing it");
+                    let _ = rustix::process::kill_process(pid, Signal::KILL);
+                    killed = true;
                 }
-                return Ok(());
             }
         }
     }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -182,14 +344,26 @@ mod tests {
     /// Testy z dziećmi zbierają każde dziecko procesu, więc idą po kolei.
     static CHILDREN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Część robocza, która się nie uruchamia, nie kończy nadzorcy: wraca do niej po przerwie.
+    fn child(role: &'static str, program: &str) -> Child {
+        Child {
+            role,
+            program: PathBuf::from(program),
+            arguments: Vec::new(),
+            environment: Vec::new(),
+            listener: crate::server::bind(0).unwrap().into(),
+        }
+    }
+
+    /// Dziecko, które się nie uruchamia, nie kończy nadzorcy: wraca do niego po przerwie.
     #[test]
-    fn a_worker_that_does_not_start_does_not_end_the_supervisor() {
+    fn a_child_that_does_not_start_does_not_end_the_supervisor() {
         let _children = CHILDREN
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let socket = crate::server::bind(0).unwrap();
-        let supervising = supervise(socket.into(), PathBuf::from("/nonexistent/aura-cell"));
+        let supervising = supervise(
+            child("serve", "/nonexistent/aura-cell"),
+            child("guard", "/nonexistent/aura-cell"),
+        );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -200,37 +374,40 @@ mod tests {
         assert!(outcome.is_err(), "the supervisor ended: {outcome:?}");
     }
 
-    /// Koniec innego dziecka (np. sieroty, którą nadzorca jako PID 1 dziedziczy) nie jest końcem
-    /// części roboczej: `reap` go zbiera, ale zwraca stan dopiero dla niej.
+    /// `reap` zbiera każde dziecko, które się skończyło (także osierocone, które nadzorca jako
+    /// PID 1 dziedziczy), i nie czeka na żywe.
     #[test]
     #[expect(
         clippy::zombie_processes,
         reason = "reap, the code under test, waits for both"
     )]
-    fn the_end_of_another_child_is_not_the_end_of_the_worker() {
+    fn reap_collects_only_the_children_that_ended() {
         let _children = CHILDREN
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let worker = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = |child: &std::process::Child| Pid::from_raw(child.id() as i32).unwrap();
+        let living = Command::new("sleep").arg("30").spawn().unwrap();
         let other = Command::new("true").spawn().unwrap();
-        let (worker, other) = (pid_of(&worker).unwrap(), pid_of(&other).unwrap());
+        let (living, other) = (pid(&living), pid(&other));
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while rustix::process::test_kill_process(other).is_ok() {
-            assert!(
-                reap(Some(worker)).unwrap().is_none(),
-                "the end of another child"
-            );
+        let mut ended = Vec::new();
+        while !ended.contains(&other) {
+            ended.extend(reap().unwrap().into_iter().map(|(pid, _)| pid));
+            assert!(!ended.contains(&living), "a living child was reaped");
             assert!(Instant::now() < deadline, "the other child is never reaped");
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        rustix::process::kill_process(worker, Signal::KILL).unwrap();
+        rustix::process::kill_process(living, Signal::KILL).unwrap();
         let status = loop {
-            if let Some(status) = reap(Some(worker)).unwrap() {
+            if let Some((_, status)) = reap().unwrap().into_iter().find(|(pid, _)| *pid == living) {
                 break status;
             }
-            assert!(Instant::now() < deadline, "the worker is never reaped");
+            assert!(
+                Instant::now() < deadline,
+                "the living child is never reaped"
+            );
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(status.terminating_signal(), Some(Signal::KILL.as_raw()));
