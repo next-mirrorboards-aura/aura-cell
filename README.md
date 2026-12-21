@@ -43,13 +43,29 @@ którego nazwa jest skrótem tego najmu.
 
 ## HTTPS
 
-- `POST /quote` z `{"nonce": <base64 dokładnie 64 bajtów>, "bind_tls": <bool, domyślnie false>}`
-  daje `{"report", "cert_chain", "tee_platform", "auxblob", "tls_bound"}` (`cert_chain` zawsze
-  pusty: łańcuch platformy pobiera weryfikujący). Nieznane pola to 400.
-- `GET /info` daje `{"tee_platform", "protocol_version": "6", "tls_public_key"}`; najmu nie podaje.
-- `GET /healthz` daje `ok`.
+- `POST /quote` z `{"nonce": <base64 dokładnie 64 bajtów>, "bind_tls": <bool, domyślnie false>,
+  "secrets": <bool, domyślnie false>}` daje `{"report", "cert_chain", "tee_platform", "auxblob",
+  "tls_bound"}` (`cert_chain` zawsze pusty: łańcuch platformy pobiera weryfikujący). Z `secrets`
+  (domena sekretów, FW-304) raport wiąże najem, usługę strażnika, zestaw HPKE, klucz oferty
+  i nonce, a odpowiedź niesie jeszcze `"hpke_key"` i `"expires_in"` (sekundy życia klucza).
+  `bind_tls` i `secrets` razem to 400. Nieznane pola to 400.
+- `POST /secrets` z pakietem sekretów (`application/octet-stream`, najwyżej 4096 bajtów) otwiera
+  go kluczem oferty i podaje klucz stanu strażnikowi przez łącze. 200 to `{"outcome": "accepted" |
+  "already_held", "held"}` z dowodem trzymania klucza; 409 `key_held` i 422 pozostałe odmowy
+  (`<kod>: <szczegół>`); 503 to brak strażnika albo wynik nieznany.
+- `GET /info` daje `{"tee_platform", "protocol_version": "6", "tls_public_key", "guard"}`;
+  `guard` to `null` bez łącza ze strażnikiem albo `{"generation", "stage"}` bez powodu stanu.
+  Najmu nie podaje.
+- `GET /healthz` daje `ok`, gdy `serve` odpowiada; `GET /readyz` daje `ok`, gdy strażnik tego
+  najmu ma klucz stanu, inaczej 503.
 
-Błędy to krótki tekst: 400 i 413 dla żądania, 429 ponad limit tempa raportów (z `Retry-After:
+Klucz oferty (HPKE) trzyma `serve` i należy do jednej generacji łącza ze strażnikiem: ginie
+z końcem łącza, więc pakiet zapieczętowany przed restartem strażnika nie otworzy się u nowego
+(FW-309). Klucz żyje najwyżej 5 minut i otwiera jeden pakiet; raport dostaje nowy, gdy bieżącemu
+zostaje mniej niż minuta. Domena sekretów odmawia (403) źródłom z samego poda (pętla zwrotna
+i adres, na który przyszło połączenie: najemca) i ma własny limit tempa.
+
+Błędy to krótki tekst: 400, 403, 413 i 415 dla żądania, 429 ponad limit tempa (z `Retry-After:
 1`), 503, gdy nie ma raportu (szczegół idzie tylko do dziennika), 404 i 405. HTTP/1.1, TLS 1.2
 i 1.3 przez rustls z aws-lc-rs; ALPN ogłasza tylko `http/1.1`, więc klient, który prosi wyłącznie
 o h2, dostaje błąd uzgodnienia, a nie ciche zejście protokołu.
@@ -63,7 +79,8 @@ Limity:
 - uzgodnienie TLS i nagłówki mają po 10 s, a całe połączenie 30 s;
 - połączenie niesie jedno żądanie (bez keep-alive), więc połączenie, które sączy ciało, nie
   trzyma miejsca dłużej;
-- połączeń naraz jest najwyżej 64;
+- połączeń naraz jest najwyżej 64, z jednego źródła 16 (sam pod to jedno źródło), więc najemca
+  nie zajmie miejsc nadawcy sekretów;
 - raportów jest najwyżej 4 na sekundę, z zapasem 8 naraz. PSP (SNP) i QGS (TDX) są wspólne dla
   wszystkich maszyn hosta, więc najemca nie może zasypać ich raportami przez `localhost`.
 
@@ -169,7 +186,7 @@ nadzorca.
 
 ## Sonda
 
-`aura-cell ready` sprawdza cztery rzeczy, a operator używa jej jako sondy startu i gotowości:
+`aura-cell started` (sonda startu) sprawdza cztery rzeczy:
 - każde gniazdo, które nasłuchuje na porcie komórki albo strażnika (z `/proc/net/tcp`
   i `/proc/net/tcp6`), jest wśród deskryptorów procesów tego kontenera z `/proc`. Nie wystarcza,
   że ktoś na porcie odpowiada: kontener najemcy dzieli sieć poda (AF-Q218 P5) i mógłby słuchać na
@@ -181,7 +198,12 @@ nadzorca.
   swoich deskryptorów. Sama sonda to też aura-cell, ale nie dziecko PID 1;
 - `serve` przechodzi pełne uzgodnienie TLS i odpowiada `200` na `GET /healthz`, każdy krok
   w 400 ms. Kolejka gniazda nadzorcy przyjmuje TCP także w przerwie, więc samo połączenie niczego
-  nie dowodzi. W przerwie komórka jest więc NotReady i brama nie kieruje do niej ruchu.
+  nie dowodzi.
+
+`aura-cell ready` (sonda gotowości) sprawdza to samo i do tego odpowiedź `200` na `GET /readyz`:
+strażnik tego najmu ma klucz stanu. W przerwie dziecka i przed dostawą klucza komórka jest więc
+NotReady i brama nie kieruje do niej ruchu, a sonda startu nie zabija komórki, która czeka na
+nadawcę.
 
 ## Obraz
 
@@ -230,6 +252,8 @@ Włączy go decyzja o publikacji.
 na Linuksie (oba porty zajęte dla każdej rodziny adresów i `SO_REUSEPORT` przez całą przerwę po
 SIGKILL dziecka, połączenie z przerwy obsłużone, drugie dziecko nietknięte z łączem nowej
 generacji, przerwy rosnące przy szybkich awariach, `oom_score_adj` i nieczytelne środowisko dzieci,
-cała sonda), serwer przez
-prawdziwy TLS z klientem, który przypina klucz jak weryfikator, oraz `report_data` z wektorami
-znanymi FW-279 (`tests/report-data.json`).
+sonda startu), łącze ze strażnikiem na Linuksie (stan, odpowiedź po id, koniec łącza, nowa
+generacja), klucze ofert (jeden pakiet, generacja, czas życia), serwer przez prawdziwy TLS na
+Linuksie z klientem, który przypina klucz jak weryfikator, z domeną sekretów na atrapie strażnika
+i atrapie klucza oferty, oraz `report_data` z wektorami znanymi FW-279
+(`tests/report-data.json`).

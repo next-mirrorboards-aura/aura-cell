@@ -1,6 +1,10 @@
 //! Komórka przez prawdziwy TLS, z klientem jak weryfikator dzwoniącego: przypina klucz serwera
 //! (SPKI z uzgodnienia TLS, którego podpis sprawdza), a ważności, wystawcy i nazwy certyfikatu nie
-//! sprawdza; zaufanie niesie raport, który wiąże ten klucz z nonce.
+//! sprawdza; zaufanie niesie raport, który wiąże ten klucz z nonce. Domenę sekretów sprawdza
+//! z atrapą strażnika na drugim końcu łącza i atrapą klucza oferty. Tylko Linux: serwer komórki
+//! i łącze ze strażnikiem (`SOCK_SEQPACKET`) są tylko na Linuksie.
+
+#![cfg(target_os = "linux")]
 
 use std::io;
 use std::net::SocketAddr;
@@ -8,9 +12,19 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aura_cell::binding::{Binding, SPKI_BYTES, nonce_data, tls_data};
+use std::os::fd::OwnedFd;
+
+use aura_cell::binding::{Binding, SPKI_BYTES, nonce_data, secrets_data, tls_data};
+use aura_cell::guard_link::GuardLink;
+use aura_cell::inbox::Inbox;
 use aura_cell::lease::Lease;
+use aura_cell::link::{
+    self, Deliver, GuardStage, MAX_FRAME, Outcome, Ready, RefusalCode, ToGuard, ToServe,
+};
 use aura_cell::report::{Configfs, Reporter, Tsm};
+use aura_cell::secrets::{
+    HPKE_SUITE, NoKey, OFFER_LIFETIME, OfferKey, OpenRefusal, Opened, Opener, Recipient,
+};
 use aura_cell::server::{Cell, Limits, listen, serve};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -27,6 +41,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
+use zeroize::Zeroizing;
 
 /// Klient bez sprawdzania certyfikatu: zapisuje SPKI serwera, a podpis uzgodnienia sprawdza, więc
 /// serwer ma klucz prywatny do tego SPKI.
@@ -77,8 +92,149 @@ impl ServerCertVerifier for Pin {
 
 struct Running {
     address: SocketAddr,
+    link: Arc<GuardLink>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
+}
+
+/// Atrapa klucza oferty: pakiet to `klucz publiczny ‖ klucz stanu ‖ u64be czas ‖ u64be
+/// wysokość`; otwiera się tylko dla swojego klucza i odbiorcy z usługą [`SERVICE`].
+#[derive(Debug)]
+struct FakeKey([u8; 32]);
+
+impl OfferKey for FakeKey {
+    fn public(&self) -> [u8; 32] {
+        self.0
+    }
+
+    fn open(&self, package: &[u8], recipient: &Recipient) -> Result<Opened, OpenRefusal> {
+        let package: &[u8; 80] = package.try_into().map_err(|_| OpenRefusal("format"))?;
+        if package[..32] != self.0 {
+            return Err(OpenRefusal("decrypt"));
+        }
+        if recipient.service != SERVICE {
+            return Err(OpenRefusal("recipient"));
+        }
+        let mut key = Box::new(Zeroizing::new([0; 32]));
+        key.copy_from_slice(&package[32..64]);
+        Ok(Opened {
+            key,
+            issued_at: u64::from_be_bytes(package[64..72].try_into().unwrap()),
+            min_height: u64::from_be_bytes(package[72..80].try_into().unwrap()),
+        })
+    }
+}
+
+/// Atrapa źródła kluczy ofert: kolejne klucze to bajty 1, 2, 3…
+#[derive(Debug, Default)]
+struct FakeOpener(std::sync::atomic::AtomicU8);
+
+impl Opener for FakeOpener {
+    fn generate(&self) -> Result<Box<dyn OfferKey>, NoKey> {
+        let next = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        Ok(Box::new(FakeKey([next; 32])))
+    }
+}
+
+/// Usługa strażnika w testach.
+const SERVICE: &str = "mania/echo";
+
+/// Klucz stanu w pakietach testów.
+const STATE_KEY: [u8; 32] = [0x5e; 32];
+
+/// Pakiet atrapy dla klucza oferty `public`.
+fn package(public: &[u8]) -> Vec<u8> {
+    [
+        public,
+        &STATE_KEY[..],
+        &1_766_300_000u64.to_be_bytes()[..],
+        &5u64.to_be_bytes()[..],
+    ]
+    .concat()
+}
+
+/// Stan strażnika tego najmu w etapie `stage`.
+fn ready(stage: GuardStage) -> Ready {
+    Ready {
+        stage,
+        service: SERVICE.to_owned(),
+        config_hash: [4; 32],
+        lease: lease(),
+        sender: [9; 32],
+        epoch: 1,
+    }
+}
+
+/// Atrapa strażnika na końcu łącza `end`: wypycha `states` po kolei (każdy następny po dostawie)
+/// i na każdą dostawę odpowiada `answer`; dostawy idą do `taken`.
+struct FakeGuard {
+    taken: std::sync::mpsc::Receiver<Deliver>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl FakeGuard {
+    fn start(
+        end: OwnedFd,
+        states: Vec<Ready>,
+        answer: impl Fn(&Deliver) -> Option<Outcome> + Send + 'static,
+    ) -> FakeGuard {
+        let (give, taken) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let push = |state: &Ready| {
+                let frame = link::encode_to_serve(&ToServe::Ready(state.clone()));
+                rustix::net::send(&end, &frame, rustix::net::SendFlags::empty()).unwrap();
+            };
+            let mut states = states.into_iter();
+            if let Some(state) = states.next() {
+                push(&state);
+            }
+            let mut buffer = [0; MAX_FRAME];
+            while let Ok(length) =
+                rustix::net::recv(&end, &mut buffer, rustix::net::RecvFlags::empty())
+                && length.0 > 0
+            {
+                let ToGuard::Deliver(deliver) = link::decode_to_guard(&buffer[..length.0]).unwrap();
+                if let Some(outcome) = answer(&deliver) {
+                    let frame = link::encode_to_serve(&ToServe::Answer(link::Answer {
+                        id: deliver.id,
+                        outcome,
+                    }));
+                    rustix::net::send(&end, &frame, rustix::net::SendFlags::empty()).unwrap();
+                }
+                if let Some(state) = states.next() {
+                    push(&state);
+                }
+                if give.send(deliver).is_err() {
+                    break;
+                }
+            }
+        });
+        FakeGuard { taken, thread }
+    }
+}
+
+/// Podaje komórce łącze generacji `generation` z atrapą strażnika i czeka, aż `serve` zobaczy
+/// pierwszy stan.
+async fn link_guard(
+    cell: &Running,
+    generation: u64,
+    states: Vec<Ready>,
+    answer: impl Fn(&Deliver) -> Option<Outcome> + Send + 'static,
+) -> FakeGuard {
+    let (serve_end, guard_end) = aura_cell::control::pair().unwrap();
+    let pushes = !states.is_empty();
+    let guard = FakeGuard::start(guard_end, states, answer);
+    cell.link.relink(generation, serve_end).unwrap();
+    let mut state = cell.link.state();
+    state
+        .wait_for(|linked| {
+            linked.as_ref().is_some_and(|linked| {
+                linked.generation == generation && (linked.ready.is_some() || !pushes)
+            })
+        })
+        .await
+        .unwrap();
+    guard
 }
 
 /// Najem komórek testu: pierwszy z wektorów FW-279.
@@ -97,13 +253,32 @@ impl Running {
         Running::start_with(reporter, Limits::CELL).await
     }
 
+    /// Komórka testu, której domena sekretów przyjmuje pętlę zwrotną.
+    async fn for_secrets() -> Running {
+        Running::start_with(
+            Reporter::Dev,
+            Limits {
+                pod_secrets: true,
+                ..Limits::CELL
+            },
+        )
+        .await
+    }
+
     async fn start_with(reporter: Reporter, limits: Limits) -> Running {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let link = Arc::new(GuardLink::default());
+        let inbox = Arc::new(Inbox::new(
+            Arc::clone(&link),
+            Arc::new(FakeOpener::default()),
+        ));
+        tokio::spawn(Arc::clone(&inbox).follow());
         let cell = Arc::new(Cell {
             reporter,
             binding: Binding::generate().unwrap(),
             lease: lease(),
+            inbox,
         });
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
@@ -116,6 +291,7 @@ impl Running {
 
         Running {
             address,
+            link,
             stop: Some(stop),
             task: Some(task),
         }
@@ -182,8 +358,31 @@ async fn call(address: SocketAddr, method: &str, path: &str, body: &[u8]) -> Ans
     .await
 }
 
+/// `POST /secrets` z pakietem `package` jako `application/octet-stream`.
+async fn deliver(address: SocketAddr, package: &[u8]) -> Answer {
+    call_typed(
+        TcpStream::connect(address).await.unwrap(),
+        "POST",
+        "/secrets",
+        Some("application/octet-stream"),
+        package,
+    )
+    .await
+}
+
 /// [`call`] na połączeniu `stream`, które już jest.
 async fn call_on(stream: TcpStream, method: &str, path: &str, body: &[u8]) -> Answer {
+    call_typed(stream, method, path, None, body).await
+}
+
+/// [`call_on`] z nagłówkiem `Content-Type` `content_type`.
+async fn call_typed(
+    stream: TcpStream,
+    method: &str,
+    path: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Answer {
     let (config, pin) = client(&[b"http/1.1"]);
     let tls = TlsConnector::from(Arc::new(config))
         .connect(ServerName::try_from("aura-cell").unwrap(), stream)
@@ -194,10 +393,14 @@ async fn call_on(stream: TcpStream, method: &str, path: &str, body: &[u8]) -> An
         .unwrap();
     tokio::spawn(connection);
 
-    let request = http::Request::builder()
+    let mut request = http::Request::builder()
         .method(method)
         .uri(path)
-        .header(http::header::HOST, "aura-cell")
+        .header(http::header::HOST, "aura-cell");
+    if let Some(content_type) = content_type {
+        request = request.header(http::header::CONTENT_TYPE, content_type);
+    }
+    let request = request
         .body(Full::new(Bytes::copy_from_slice(body)))
         .unwrap();
     let response = sender.send_request(request).await.unwrap();
@@ -233,6 +436,10 @@ fn nonce() -> [u8; 64] {
     std::array::from_fn(|i| i as u8)
 }
 
+fn secrets_quote() -> Vec<u8> {
+    serde_json::to_vec(&json!({ "nonce": STANDARD.encode(nonce()), "secrets": true })).unwrap()
+}
+
 fn quote_body(bind_tls: Option<bool>) -> Vec<u8> {
     let mut body = json!({ "nonce": STANDARD.encode(nonce()) });
     if let Some(bind_tls) = bind_tls {
@@ -266,8 +473,14 @@ async fn the_report_binds_the_key_of_the_tls_session_to_the_nonce() {
     let info_json = info.json();
     assert_eq!(
         keys(&info_json),
-        ["protocol_version", "tee_platform", "tls_public_key"]
+        [
+            "guard",
+            "protocol_version",
+            "tee_platform",
+            "tls_public_key"
+        ]
     );
+    assert_eq!(info_json["guard"], Value::Null, "no guard yet");
     assert_eq!(info_json["tee_platform"], "dev");
     assert_eq!(info_json["protocol_version"], "6");
     assert_eq!(
@@ -355,35 +568,35 @@ async fn what_is_not_a_quote_is_refused_with_a_short_text() {
             "/quote",
             format!(r#"{{"nonce":"{good}","x":1}}"#).into_bytes(),
             400,
-            "the request is not {\"nonce\", \"bind_tls\"} in JSON",
+            "the request is not {\"nonce\", \"bind_tls\", \"secrets\"} in JSON",
         ),
         (
             "POST",
             "/quote",
             format!(r#"{{"nonce":"{good}","bind_tls":"yes"}}"#).into_bytes(),
             400,
-            "the request is not {\"nonce\", \"bind_tls\"} in JSON",
+            "the request is not {\"nonce\", \"bind_tls\", \"secrets\"} in JSON",
         ),
         (
             "POST",
             "/quote",
             b"{".to_vec(),
             400,
-            "the request is not {\"nonce\", \"bind_tls\"} in JSON",
+            "the request is not {\"nonce\", \"bind_tls\", \"secrets\"} in JSON",
         ),
         (
             "POST",
             "/quote",
             b"{}".to_vec(),
             400,
-            "the request is not {\"nonce\", \"bind_tls\"} in JSON",
+            "the request is not {\"nonce\", \"bind_tls\", \"secrets\"} in JSON",
         ),
         (
             "POST",
             "/quote",
             b"".to_vec(),
             400,
-            "the request is not {\"nonce\", \"bind_tls\"} in JSON",
+            "the request is not {\"nonce\", \"bind_tls\", \"secrets\"} in JSON",
         ),
         (
             "POST",
@@ -416,6 +629,36 @@ async fn what_is_not_a_quote_is_refused_with_a_short_text() {
         ("GET", "/quote", Vec::new(), 405, "method not allowed"),
         ("POST", "/info", Vec::new(), 405, "method not allowed"),
         ("DELETE", "/healthz", Vec::new(), 405, "method not allowed"),
+        ("GET", "/secrets", Vec::new(), 405, "method not allowed"),
+        ("POST", "/readyz", Vec::new(), 405, "method not allowed"),
+        (
+            "POST",
+            "/quote",
+            format!(r#"{{"nonce":"{good}","bind_tls":true,"secrets":true}}"#).into_bytes(),
+            400,
+            "a report binds the TLS key or secrets, not both",
+        ),
+        (
+            "POST",
+            "/quote",
+            format!(r#"{{"nonce":"{good}","secrets":true}}"#).into_bytes(),
+            403,
+            "the secrets domain is not for the pod itself",
+        ),
+        (
+            "POST",
+            "/secrets",
+            Vec::new(),
+            403,
+            "the secrets domain is not for the pod itself",
+        ),
+        (
+            "GET",
+            "/readyz",
+            Vec::new(),
+            503,
+            "the guard holds no state key",
+        ),
         ("GET", "/", Vec::new(), 404, "not found"),
         ("GET", "/quote/", Vec::new(), 404, "not found"),
         ("GET", "/healthz", Vec::new(), 200, "ok"),
@@ -665,6 +908,10 @@ async fn the_cell_listens_on_ipv6_and_ipv4_at_once() {
         reporter: Reporter::Dev,
         binding: Binding::generate().unwrap(),
         lease: lease(),
+        inbox: Arc::new(Inbox::new(
+            Arc::new(GuardLink::default()),
+            Arc::new(FakeOpener::default()),
+        )),
     });
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
@@ -715,9 +962,370 @@ async fn a_report_binds_the_lease_of_the_cell() {
     cell.stop().await;
 }
 
-/// Nadzorca komórki z dwojgiem dzieci jako proces (tylko Linux: gniazda sterujące to
-/// `SOCK_SEQPACKET`).
-#[cfg(target_os = "linux")]
+/// Raport domeny sekretów wiąże najem, usługę strażnika, zestaw HPKE, klucz oferty i nonce
+/// (FW-304); odpowiedź niesie klucz i czas jego życia, a `/info` stan strażnika bez powodu.
+#[tokio::test]
+async fn a_report_for_secrets_binds_the_offer_key() {
+    let cell = Running::for_secrets().await;
+    let _guard = link_guard(&cell, 1, vec![ready(GuardStage::AwaitingSecrets)], |_| None).await;
+
+    let quote = call(cell.address, "POST", "/quote", &secrets_quote()).await;
+    assert_eq!(
+        quote.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&quote.body)
+    );
+    let quote = quote.json();
+    assert_eq!(
+        keys(&quote),
+        [
+            "auxblob",
+            "cert_chain",
+            "expires_in",
+            "hpke_key",
+            "report",
+            "tee_platform",
+            "tls_bound"
+        ]
+    );
+    let key: [u8; 32] = decode(&quote["hpke_key"]).try_into().unwrap();
+    assert_eq!(quote["expires_in"], OFFER_LIFETIME.as_secs());
+    assert_eq!(quote["tls_bound"], false);
+    assert_eq!(
+        decode(&quote["report"]),
+        [
+            b"DEV\0".as_slice(),
+            &secrets_data(&lease(), SERVICE, HPKE_SUITE, &key, &nonce())
+        ]
+        .concat()
+    );
+
+    // Ten sam klucz, póki zostaje mu czas na pieczętowanie.
+    let again = call(cell.address, "POST", "/quote", &secrets_quote())
+        .await
+        .json();
+    assert_eq!(decode(&again["hpke_key"]), key);
+
+    let info = call(cell.address, "GET", "/info", b"").await.json();
+    assert_eq!(
+        info["guard"],
+        json!({ "generation": 1, "stage": "awaiting_secrets" })
+    );
+    let readyz = call(cell.address, "GET", "/readyz", b"").await;
+    assert_eq!(
+        (readyz.status, readyz.text().as_str()),
+        (503, "the guard holds no state key")
+    );
+
+    cell.stop().await;
+}
+
+/// Pakiet dla klucza oferty idzie do strażnika z odbiorcą z jego stanu, a dowód trzymania klucza
+/// wraca do nadawcy. Klucz oferty otwiera jeden pakiet; po kluczu stanu komórka jest gotowa.
+#[tokio::test]
+async fn a_package_goes_to_the_guard_and_its_proof_comes_back() {
+    let cell = Running::for_secrets().await;
+    let guard = link_guard(
+        &cell,
+        1,
+        vec![
+            ready(GuardStage::AwaitingSecrets),
+            ready(GuardStage::Starting),
+        ],
+        |_| Some(Outcome::Accepted { held: [3; 32] }),
+    )
+    .await;
+
+    let quote = call(cell.address, "POST", "/quote", &secrets_quote())
+        .await
+        .json();
+    let key = decode(&quote["hpke_key"]);
+    let answer = deliver(cell.address, &package(&key)).await;
+    assert_eq!(
+        answer.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert_eq!(
+        answer.json(),
+        json!({ "outcome": "accepted", "held": STANDARD.encode([3; 32]) })
+    );
+
+    let delivered = guard.taken.recv().unwrap();
+    assert_eq!(**delivered.key, STATE_KEY);
+    assert_eq!(
+        (
+            delivered.issued_at,
+            delivered.min_height,
+            delivered.hpke.to_vec()
+        ),
+        (1_766_300_000, 5, key.clone())
+    );
+    assert_eq!(
+        (
+            delivered.service.as_str(),
+            delivered.config_hash,
+            delivered.sender,
+            delivered.epoch,
+            &delivered.lease,
+        ),
+        (SERVICE, [4; 32], [9; 32], 1, &lease())
+    );
+
+    // Ten sam pakiet drugi raz: klucz oferty już go otworzył i zginął.
+    let again = deliver(cell.address, &package(&key)).await;
+    assert_eq!((again.status, again.text().as_str()), (422, "no_offer"));
+
+    let mut state = cell.link.state();
+    state
+        .wait_for(|linked| {
+            linked
+                .as_ref()
+                .and_then(|linked| linked.ready.as_ref())
+                .is_some_and(|ready| ready.stage == GuardStage::Starting)
+        })
+        .await
+        .unwrap();
+    assert_eq!(call(cell.address, "GET", "/readyz", b"").await.status, 200);
+
+    cell.stop().await;
+}
+
+/// AF-Q282: klucz oferty żyje tyle co jeden proces strażnika. Pakiet na klucz generacji N nie
+/// otwiera się po restarcie strażnika (generacja N+1), a raport N+1 ma inny klucz.
+#[tokio::test]
+async fn a_package_for_the_guard_before_a_restart_is_refused() {
+    let cell = Running::for_secrets().await;
+    let first = link_guard(&cell, 1, vec![ready(GuardStage::AwaitingSecrets)], |_| None).await;
+    let quote = call(cell.address, "POST", "/quote", &secrets_quote())
+        .await
+        .json();
+    let old = decode(&quote["hpke_key"]);
+
+    // Strażnik pada: bez łącza nie ma raportu sekretów ani dostawy.
+    drop(first.taken);
+    let mut state = cell.link.state();
+    let (serve_end, guard_end) = aura_cell::control::pair().unwrap();
+    drop(guard_end);
+    cell.link.relink(2, serve_end).unwrap();
+    state.wait_for(Option::is_none).await.unwrap();
+    first.thread.join().unwrap();
+    let quote = call(cell.address, "POST", "/quote", &secrets_quote()).await;
+    assert_eq!((quote.status, quote.text().as_str()), (503, "no guard"));
+    let answer = deliver(cell.address, &package(&old)).await;
+    assert_eq!((answer.status, answer.text().as_str()), (503, "no guard"));
+    let info = call(cell.address, "GET", "/info", b"").await.json();
+    assert_eq!(info["guard"], Value::Null);
+
+    // Nowy proces strażnika: stary pakiet się nie otwiera, raport ma nowy klucz.
+    let _second = link_guard(&cell, 3, vec![ready(GuardStage::AwaitingSecrets)], |_| {
+        Some(Outcome::Accepted { held: [3; 32] })
+    })
+    .await;
+    let answer = deliver(cell.address, &package(&old)).await;
+    assert_eq!((answer.status, answer.text().as_str()), (422, "no_offer"));
+    let quote = call(cell.address, "POST", "/quote", &secrets_quote())
+        .await
+        .json();
+    let new = decode(&quote["hpke_key"]);
+    assert_ne!(new, old);
+    assert_eq!(
+        deliver(cell.address, &package(&old)).await.text(),
+        "decrypt"
+    );
+    assert_eq!(deliver(cell.address, &package(&new)).await.status, 200);
+
+    cell.stop().await;
+}
+
+/// Odmowy strażnika przechodzą z kodem i tekstem: klucz już trzymany to 409, reszta 422.
+#[tokio::test]
+async fn the_refusals_of_the_guard_keep_their_names() {
+    for (code, status, text) in [
+        (RefusalCode::KeyHeld, 409, "key_held: refusing"),
+        (RefusalCode::IssuedLater, 422, "issued_later: refusing"),
+        (
+            RefusalCode::NotForThisGuard,
+            422,
+            "not_for_this_guard: refusing",
+        ),
+    ] {
+        let cell = Running::for_secrets().await;
+        let _guard = link_guard(
+            &cell,
+            1,
+            vec![ready(GuardStage::AwaitingSecrets)],
+            move |_| {
+                Some(Outcome::Refused {
+                    code,
+                    text: "refusing".to_owned(),
+                })
+            },
+        )
+        .await;
+        let quote = call(cell.address, "POST", "/quote", &secrets_quote())
+            .await
+            .json();
+        let answer = deliver(cell.address, &package(&decode(&quote["hpke_key"]))).await;
+        assert_eq!((answer.status, answer.text().as_str()), (status, text));
+        cell.stop().await;
+    }
+}
+
+/// Strażnik, który bierze pakiet i milczy, daje wynik nieznany (503), a nadawca pyta o nowy raport.
+#[tokio::test]
+async fn a_silent_guard_leaves_the_outcome_unknown() {
+    let cell = Running::for_secrets().await;
+    let _guard = link_guard(&cell, 1, vec![ready(GuardStage::AwaitingSecrets)], |_| None).await;
+    let quote = call(cell.address, "POST", "/quote", &secrets_quote())
+        .await
+        .json();
+    let answer = deliver(cell.address, &package(&decode(&quote["hpke_key"]))).await;
+    assert_eq!(
+        (answer.status, answer.text().as_str()),
+        (
+            503,
+            "the outcome is unknown; read /info and ask for a new report"
+        )
+    );
+
+    cell.stop().await;
+}
+
+/// Bez stanu strażnika albo ze strażnikiem innego najmu komórka nie daje raportu sekretów ani nie
+/// przyjmuje pakietu.
+#[tokio::test]
+async fn a_guard_without_a_state_or_of_another_lease_takes_no_secrets() {
+    let cell = Running::for_secrets().await;
+    let _silent = link_guard(&cell, 1, Vec::new(), |_| None).await;
+    for (path, body) in [("/quote", secrets_quote()), ("/secrets", package(&[1; 32]))] {
+        let answer = if path == "/secrets" {
+            deliver(cell.address, &body).await
+        } else {
+            call(cell.address, "POST", path, &body).await
+        };
+        assert_eq!(
+            (answer.status, answer.text().as_str()),
+            (503, "the guard has not told its state"),
+            "{path}"
+        );
+    }
+    let info = call(cell.address, "GET", "/info", b"").await.json();
+    assert_eq!(info["guard"], json!({ "generation": 1, "stage": null }));
+
+    let other = Ready {
+        lease: lease_at(2),
+        ..ready(GuardStage::Serving)
+    };
+    let _other = link_guard(&cell, 2, vec![other], |_| None).await;
+    let answer = call(cell.address, "POST", "/quote", &secrets_quote()).await;
+    assert_eq!(
+        (answer.status, answer.text().as_str()),
+        (503, "the guard is of another lease")
+    );
+    assert_eq!(call(cell.address, "GET", "/readyz", b"").await.status, 503);
+
+    cell.stop().await;
+}
+
+/// Pakiet ma jeden typ i granicę rozmiaru, a jego bajty nie trafiają do odpowiedzi.
+#[tokio::test]
+async fn a_package_has_one_type_and_a_size_limit() {
+    let cell = Running::for_secrets().await;
+    let _guard = link_guard(&cell, 1, vec![ready(GuardStage::AwaitingSecrets)], |_| None).await;
+
+    for content_type in [None, Some("application/json")] {
+        let answer = call_typed(
+            TcpStream::connect(cell.address).await.unwrap(),
+            "POST",
+            "/secrets",
+            content_type,
+            &package(&[1; 32]),
+        )
+        .await;
+        assert_eq!(
+            (answer.status, answer.text().as_str()),
+            (415, "a package is application/octet-stream"),
+            "{content_type:?}"
+        );
+    }
+    let answer = deliver(cell.address, &vec![0x5e; 4097]).await;
+    assert_eq!(
+        (answer.status, answer.text().as_str()),
+        (413, "the package is larger than 4096 bytes")
+    );
+    let answer = deliver(cell.address, &[0x5e; 79]).await;
+    assert_eq!((answer.status, answer.text().as_str()), (422, "no_offer"));
+    call(cell.address, "POST", "/quote", &secrets_quote()).await;
+    let answer = deliver(cell.address, &[0x5e; 79]).await;
+    assert_eq!((answer.status, answer.text().as_str()), (422, "format"));
+
+    cell.stop().await;
+}
+
+/// Domena sekretów ma własny limit tempa: raporty bez sekretów go nie wyczerpią.
+#[tokio::test]
+async fn the_secrets_domain_has_its_own_rate() {
+    let cell = Running::start_with(
+        Reporter::Dev,
+        Limits {
+            reports_per_second: 1,
+            report_burst: 1,
+            pod_secrets: true,
+            ..Limits::CELL
+        },
+    )
+    .await;
+    let _guard = link_guard(&cell, 1, vec![ready(GuardStage::AwaitingSecrets)], |_| None).await;
+
+    assert_eq!(
+        call(cell.address, "POST", "/quote", &quote_body(None))
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        call(cell.address, "POST", "/quote", &quote_body(None))
+            .await
+            .status,
+        429
+    );
+    assert_eq!(
+        call(cell.address, "POST", "/quote", &secrets_quote())
+            .await
+            .status,
+        200
+    );
+    let answer = deliver(cell.address, &package(&[1; 32])).await;
+    assert_eq!(
+        (answer.status, answer.text().as_str()),
+        (429, "too many deliveries")
+    );
+
+    cell.stop().await;
+}
+
+/// Jedno źródło (sam pod) trzyma najwyżej 16 połączeń; kolejne komórka zamyka od razu, a inne
+/// źródła mają swoje miejsca.
+#[tokio::test]
+async fn one_source_holds_at_most_its_share_of_connections() {
+    let cell = Running::start(Reporter::Dev).await;
+
+    let _silent = silent_connections(cell.address, 16).await;
+    // Kolejność accept: połączenie ponad udział zamyka komórka, zanim przeczyta z niego bajt.
+    let mut over = TcpStream::connect(cell.address).await.unwrap();
+    let mut byte = [0; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), over.read(&mut byte))
+        .await
+        .expect("the cell closes a connection over the share");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+
+    cell.stop().await;
+}
+
+/// Nadzorca komórki z dwojgiem dzieci jako proces.
 mod supervised {
     use super::*;
 
@@ -1238,12 +1846,13 @@ mod supervised {
     /// i gniazdo, które nikogo nie przyjmuje, to NotReady w czasie sondy.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_probe_hears_serve_and_not_a_held_socket() {
-        use aura_cell::ready::{HEALTHZ_TIMEOUT, ReadyError, healthz};
+        use aura_cell::ready::{HEALTHZ, HEALTHZ_TIMEOUT, ReadyError, answers};
+        let healthz = |port| answers(port, HEALTHZ, HEALTHZ_TIMEOUT);
 
         let cell = Supervised::start(&lease().to_string());
         cell.healthy().await;
         let port = cell.port;
-        tokio::task::spawn_blocking(move || healthz(port, HEALTHZ_TIMEOUT))
+        tokio::task::spawn_blocking(move || healthz(port))
             .await
             .unwrap()
             .unwrap();
@@ -1252,7 +1861,7 @@ mod supervised {
         failing.wait_children("serve", 1).await;
         let port = failing.port;
         let started = std::time::Instant::now();
-        let answer = tokio::task::spawn_blocking(move || healthz(port, HEALTHZ_TIMEOUT))
+        let answer = tokio::task::spawn_blocking(move || healthz(port))
             .await
             .unwrap();
         assert!(matches!(answer, Err(ReadyError::Silent(_))), "{answer:?}");
@@ -1264,7 +1873,7 @@ mod supervised {
 
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = held.local_addr().unwrap().port();
-        let answer = tokio::task::spawn_blocking(move || healthz(port, HEALTHZ_TIMEOUT))
+        let answer = tokio::task::spawn_blocking(move || healthz(port))
             .await
             .unwrap();
         assert!(matches!(answer, Err(ReadyError::Silent(_))), "{answer:?}");
@@ -1273,9 +1882,10 @@ mod supervised {
 
     /// Oboje dzieci padają pierwsze przy braku pamięci, nie dają się zrzucić ani podejrzeć
     /// (`/proc/<pid>/environ` nieczytelne dla innych procesów tego użytkownika), a cała sonda
-    /// przechodzi z nadzorcą jako rodzicem.
+    /// startu przechodzi z nadzorcą jako rodzicem. Sonda gotowości czeka na klucz stanu
+    /// strażnika, którego zastępca przed cięciem K17 S4 nigdy nie ma.
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_children_go_first_when_memory_runs_out_and_the_whole_probe_passes() {
+    async fn the_children_go_first_when_memory_runs_out_and_the_start_probe_passes() {
         let cell = Supervised::with(&[
             ("AURA_CELL_DEV", "1"),
             ("AURA_CELL_LEASE", &lease().to_string()),
@@ -1305,12 +1915,19 @@ mod supervised {
         }
 
         let (port, guard_port, supervisor) = (cell.port, cell.guard_port, cell.process.id());
-        tokio::task::spawn_blocking(move || {
-            aura_cell::ready::ready(Path::new("/proc"), port, guard_port, supervisor)
+        let (started, ready) = tokio::task::spawn_blocking(move || {
+            (
+                aura_cell::ready::started(Path::new("/proc"), port, guard_port, supervisor),
+                aura_cell::ready::ready(Path::new("/proc"), port, guard_port, supervisor),
+            )
         })
         .await
-        .unwrap()
         .unwrap();
+        started.unwrap();
+        assert!(
+            matches!(&ready, Err(aura_cell::ready::ReadyError::NoStateKey(answer)) if answer.contains("503")),
+            "{ready:?}"
+        );
     }
 }
 
@@ -1318,7 +1935,7 @@ mod supervised {
 /// NotReady.
 #[test]
 fn only_an_answer_of_200_is_healthy() {
-    use aura_cell::ready::{HEALTHZ_TIMEOUT, ReadyError, healthz};
+    use aura_cell::ready::{HEALTHZ, HEALTHZ_TIMEOUT, ReadyError, answers};
     use std::io::{Read, Write};
 
     let config = Arc::new(Binding::generate().unwrap().server_config().unwrap());
@@ -1341,7 +1958,7 @@ fn only_an_answer_of_200_is_healthy() {
         let _ = tls.flush();
     });
 
-    let answer = healthz(port, HEALTHZ_TIMEOUT * 5);
+    let answer = answers(port, HEALTHZ, HEALTHZ_TIMEOUT * 5);
     assert!(matches!(answer, Err(ReadyError::Silent(_))), "{answer:?}");
     server.join().unwrap();
 }

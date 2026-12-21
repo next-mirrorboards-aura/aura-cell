@@ -1,0 +1,77 @@
+//! Skrzynka sekretów `serve` (tylko Linux): łącze ze strażnikiem ([`crate::guard_link`]) i klucze
+//! ofert ([`crate::secrets::Offers`]) razem.
+
+use std::sync::Arc;
+
+use thiserror::Error;
+
+use crate::guard_link::GuardLink;
+use crate::lease::Lease;
+use crate::link::{GuardStage, Ready};
+use crate::secrets::{Offers, Opener};
+
+/// Skrzynka sekretów `serve`: łącze ze strażnikiem i klucze ofert.
+#[derive(Debug)]
+pub struct Inbox {
+    pub link: Arc<GuardLink>,
+    pub offers: Offers,
+}
+
+/// Dlaczego komórka nie przyjmuje teraz sekretów.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum Unavailable {
+    #[error("no guard")]
+    NoGuard,
+    #[error("the guard has not told its state")]
+    NoState,
+    #[error("the guard is of another lease")]
+    OtherLease,
+}
+
+impl Inbox {
+    pub fn new(link: Arc<GuardLink>, opener: Arc<dyn Opener>) -> Inbox {
+        Inbox {
+            link,
+            offers: Offers::new(opener),
+        }
+    }
+
+    /// Zapomina klucze ofert, gdy łącze się kończy albo przychodzi nowe; działa do końca `serve`.
+    pub async fn follow(self: Arc<Self>) {
+        let mut state = self.link.state();
+        let mut generation = state
+            .borrow_and_update()
+            .as_ref()
+            .map(|linked| linked.generation);
+        while state.changed().await.is_ok() {
+            let now = state
+                .borrow_and_update()
+                .as_ref()
+                .map(|linked| linked.generation);
+            if now != generation {
+                self.offers.forget();
+                generation = now;
+            }
+        }
+    }
+
+    /// Generacja łącza i stan strażnika, gdy strażnik jest, podał stan i jest strażnikiem najmu
+    /// `lease` tej komórki (M8 przeglądu planu S4).
+    pub fn ready(&self, lease: &Lease) -> Result<(u64, Ready), Unavailable> {
+        let state = self.link.state();
+        let state = state.borrow();
+        let linked = state.as_ref().ok_or(Unavailable::NoGuard)?;
+        let ready = linked.ready.as_ref().ok_or(Unavailable::NoState)?;
+        if ready.lease != *lease {
+            return Err(Unavailable::OtherLease);
+        }
+        Ok((linked.generation, ready.clone()))
+    }
+
+    /// Czy strażnik tej komórki ma klucz stanu (H1 przeglądu planu S4): każdy stan po
+    /// [`GuardStage::AwaitingSecrets`].
+    pub fn holds_a_key(&self, lease: &Lease) -> bool {
+        self.ready(lease)
+            .is_ok_and(|(_, ready)| ready.stage != GuardStage::AwaitingSecrets)
+    }
+}

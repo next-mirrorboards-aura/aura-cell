@@ -1,6 +1,8 @@
-//! Sonda operatora `aura-cell ready` (AF-Q218 P5): czy port komórki i port strażnika nasłuchują
-//! tylko w procesach tego kontenera, czy trzyma je nadzorca, czy oboje dzieci żyją i czy `serve`
-//! odpowiada.
+//! Sondy operatora (AF-Q218 P5). `aura-cell started` (sonda startu): czy port komórki i port
+//! strażnika nasłuchują tylko w procesach tego kontenera, czy trzyma je nadzorca, czy oboje dzieci
+//! żyją i czy `serve` odpowiada ([`started`]). `aura-cell ready` (sonda gotowości): to samo i do
+//! tego strażnik tego najmu ma klucz stanu (H1 przeglądu planu S4, [`ready`]). Komórka bez klucza
+//! stanu żyje i czeka na nadawcę, ale wywołań nie przyjmuje.
 //!
 //! Kontener najemcy dzieli sieć poda i może nasłuchiwać na porcie, gdy komórka nie nasłuchuje,
 //! albo obok niej w drugiej rodzinie adresów (np. `[::]:8790` z `IPV6_V6ONLY`), ale nie dzieli
@@ -12,7 +14,7 @@
 //! a ich kolejka przyjmuje wtedy połączenia TCP. Gotowa jest więc tylko komórka, w której oboje
 //! dzieci (`aura-cell serve` i `aura-cell guard`) są dziećmi nadzorcy i trzymają swój port
 //! ([`child`]; sama sonda to też aura-cell, ale nie dziecko nadzorcy), a `serve` odpowiada `200`
-//! na `GET /healthz` po pełnym uzgodnieniu TLS ([`healthz`]).
+//! na `GET /healthz` po pełnym uzgodnieniu TLS ([`answers`]).
 
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
@@ -53,13 +55,32 @@ pub enum ReadyError {
     NoChild { role: &'static str, supervisor: u32 },
     #[error("serve does not answer: {0}")]
     Silent(String),
+    #[error("the guard holds no state key: {0}")]
+    NoStateKey(String),
 }
 
-/// Sprawdza całą komórkę: port komórki `port` i port strażnika `guard_port` tylko w procesach
-/// `proc` ([`ours`]) i u nadzorcy `supervisor` ([`held`]), dzieci `serve` i `guard` ([`child`])
-/// i odpowiedź `serve` na porcie ([`healthz`]). Port 0 (od systemu, [`crate::config::port`]) to
-/// [`ReadyError::SystemPort`]: sonda nie wie, który port komórka trzyma.
+/// Ścieżka sondy startu: `serve` odpowiada.
+pub const HEALTHZ: &str = "/healthz";
+
+/// Ścieżka sondy gotowości: strażnik ma klucz stanu.
+pub const READYZ: &str = "/readyz";
+
+/// Sprawdza gotowość komórki: [`started`] i odpowiedź `200` na [`READYZ`] (strażnik ma klucz
+/// stanu); inna odpowiedź to [`ReadyError::NoStateKey`].
 pub fn ready(proc: &Path, port: u16, guard_port: u16, supervisor: u32) -> Result<(), ReadyError> {
+    started(proc, port, guard_port, supervisor)?;
+    answers(port, READYZ, HEALTHZ_TIMEOUT).map_err(|error| match error {
+        ReadyError::Silent(answer) => ReadyError::NoStateKey(answer),
+        other => other,
+    })
+}
+
+/// Sprawdza start komórki: port komórki `port` i port strażnika `guard_port` tylko w procesach
+/// `proc` ([`ours`]) i u nadzorcy `supervisor` ([`held`]), dzieci `serve` i `guard` ([`child`])
+/// i odpowiedź `serve` na [`HEALTHZ`] ([`answers`]). Port 0 (od systemu,
+/// [`crate::config::port`]) to [`ReadyError::SystemPort`]: sonda nie wie, który port komórka
+/// trzyma.
+pub fn started(proc: &Path, port: u16, guard_port: u16, supervisor: u32) -> Result<(), ReadyError> {
     if port == 0 || guard_port == 0 {
         return Err(ReadyError::SystemPort);
     }
@@ -69,7 +90,7 @@ pub fn ready(proc: &Path, port: u16, guard_port: u16, supervisor: u32) -> Result
     held(proc, supervisor, guard_port, &guarding)?;
     child(proc, supervisor, "serve", &serving)?;
     child(proc, supervisor, "guard", &guarding)?;
-    healthz(port, HEALTHZ_TIMEOUT)
+    answers(port, HEALTHZ, HEALTHZ_TIMEOUT)
 }
 
 /// Sprawdza, czy nadzorca `supervisor` trzyma wśród swoich deskryptorów każde gniazdo `listening`
@@ -167,9 +188,10 @@ fn is_pid(name: &str) -> bool {
 }
 
 /// Sprawdza, czy na `port` pętli zwrotnej ktoś przechodzi uzgodnienie TLS i odpowiada `200` na
-/// `GET /healthz`, każdy krok w `timeout`. Klucza serwera nie przypina: sprawdza tylko podpis
-/// uzgodnienia; to, że port trzyma komórka, mówi [`ours`].
-pub fn healthz(port: u16, timeout: Duration) -> Result<(), ReadyError> {
+/// `GET path`, każdy krok w `timeout`; inna odpowiedź to [`ReadyError::Silent`] z jej pierwszym
+/// wierszem. Klucza serwera nie przypina: sprawdza tylko podpis uzgodnienia; to, że port trzyma
+/// komórka, mówi [`ours`].
+pub fn answers(port: u16, path: &str, timeout: Duration) -> Result<(), ReadyError> {
     let silent = |error: &dyn std::fmt::Display| ReadyError::Silent(error.to_string());
 
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -195,7 +217,8 @@ pub fn healthz(port: u16, timeout: Duration) -> Result<(), ReadyError> {
         ClientConnection::new(Arc::new(config), name).map_err(|error| silent(&error))?;
 
     let mut tls = StreamOwned::new(connection, stream);
-    tls.write_all(b"GET /healthz HTTP/1.1\r\nHost: aura-cell\r\nConnection: close\r\n\r\n")
+    let request = format!("GET {path} HTTP/1.1\r\nHost: aura-cell\r\nConnection: close\r\n\r\n");
+    tls.write_all(request.as_bytes())
         .map_err(|error| silent(&error))?;
 
     let mut answer = Vec::new();

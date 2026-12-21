@@ -2,7 +2,7 @@
 //! ([`aura_cell::supervisor`]), który wiąże port komórki i port strażnika i uruchamia dzieci
 //! `aura-cell serve` (raport atestacji przez HTTPS) i `aura-cell guard` (strażnik). Każde dziecko
 //! dostaje swój listener i koniec łącza przez gniazdo sterujące ([`aura_cell::control`]).
-//! `aura-cell ready` to sonda operatora.
+//! `aura-cell started` i `aura-cell ready` to sondy operatora (startu i gotowości).
 //!
 //! Przed cięciem K17 S4 (AF-Q278: aura-cell z aura-guard i SDK) `guard` to zastępca: trzyma swój
 //! port i łącze, nie odpowiada i nie obsługuje wywołań.
@@ -29,7 +29,10 @@ mod cell {
     use aura_cell::binding::Binding;
     use aura_cell::config::{self, Source};
     use aura_cell::control::{self, Control, Receiver};
+    use aura_cell::guard_link::GuardLink;
+    use aura_cell::inbox::Inbox;
     use aura_cell::report::{self, Reporter, System, TSM_REPORT, Tsm};
+    use aura_cell::secrets::{NoKey, OfferKey, Opener};
     use aura_cell::server::{self, Cell, Limits};
     use aura_cell::supervisor::Child;
     use tokio::signal::unix::{SignalKind, signal};
@@ -46,6 +49,7 @@ mod cell {
             [] => supervise(),
             [command] if command == "serve" => serve(),
             [command] if command == "guard" => guard(),
+            [command] if command == "started" => started(),
             [command] if command == "ready" => ready(),
             _ => {
                 eprintln!("usage: aura-cell [serve|guard|ready]");
@@ -154,10 +158,17 @@ mod cell {
         let binding = Binding::generate()?;
         let runtime = runtime()?;
 
+        let link = {
+            let guard_link = Arc::new(GuardLink::default());
+            guard_link.relink(generation, link)?;
+            guard_link
+        };
+        let inbox = Arc::new(Inbox::new(Arc::clone(&link), Arc::new(Unopened)));
         let cell = Arc::new(Cell {
             reporter,
             binding,
             lease,
+            inbox,
         });
         runtime.block_on(run(
             listener,
@@ -165,8 +176,18 @@ mod cell {
             cell,
             Receiver::new(control)?,
             generation,
-            link,
         ))
+    }
+
+    /// Źródło kluczy ofert przed cięciem K17 S4: zastępca strażnika nie podaje stanu, więc `serve`
+    /// nie dochodzi do klucza oferty; cięcie podaje tu `open_in_cell` z SDK aury.
+    #[derive(Debug)]
+    struct Unopened;
+
+    impl Opener for Unopened {
+        fn generate(&self) -> Result<Box<dyn OfferKey>, NoKey> {
+            Err(NoKey("the cell opens no package before the cut"))
+        }
     }
 
     /// Zastępca strażnika do cięcia K17 S4: trzyma listener i łącze, aż nadzorca go zatrzyma.
@@ -180,13 +201,28 @@ mod cell {
                 generation,
                 "a guard stand-in: it holds its port and link until the cut"
             );
-            stopped(&mut receiver, link).await?;
-            drop(listener);
+            let mut link = link;
+            stopped(&mut receiver, |_, new| {
+                link = new;
+                Ok(())
+            })
+            .await?;
+            drop((link, listener));
             Ok(())
         })
     }
 
-    /// Sonda: nadzorca jest PID 1 kontenera.
+    /// Sonda startu: nadzorca jest PID 1 kontenera.
+    fn started() -> Outcome {
+        Ok(aura_cell::ready::started(
+            Path::new("/proc"),
+            config::port(variable)?,
+            config::guard_port(variable)?,
+            1,
+        )?)
+    }
+
+    /// Sonda gotowości: nadzorca jest PID 1 kontenera.
     fn ready() -> Outcome {
         Ok(aura_cell::ready::ready(
             Path::new("/proc"),
@@ -196,9 +232,12 @@ mod cell {
         )?)
     }
 
-    /// Czeka na SIGTERM, SIGINT albo koniec gniazda sterującego i przez ten czas wymienia łącze
-    /// `link` na każde nowe od nadzorcy.
-    async fn stopped(receiver: &mut Receiver, mut link: OwnedFd) -> Result<(), String> {
+    /// Czeka na SIGTERM, SIGINT albo koniec gniazda sterującego i przez ten czas podaje
+    /// `relink` każde nowe łącze od nadzorcy.
+    async fn stopped(
+        receiver: &mut Receiver,
+        mut relink: impl FnMut(u64, OwnedFd) -> Result<(), String>,
+    ) -> Result<(), String> {
         let signals = |kind| signal(kind).map_err(|error| error.to_string());
         let mut terminate = signals(SignalKind::terminate())?;
         let mut interrupt = signals(SignalKind::interrupt())?;
@@ -207,8 +246,8 @@ mod cell {
                 _ = terminate.recv() => break,
                 _ = interrupt.recv() => break,
                 message = receiver.next() => match message.map_err(|error| error.to_string())? {
-                    Some(Control::Relink { generation, link: new }) => {
-                        link = new;
+                    Some(Control::Relink { generation, link }) => {
+                        relink(generation, link)?;
                         tracing::info!(generation, "a new link");
                     }
                     Some(Control::Start { .. }) => {
@@ -222,7 +261,6 @@ mod cell {
             }
         }
         tracing::info!("stopping");
-        drop(link);
         Ok(())
     }
 
@@ -253,7 +291,6 @@ mod cell {
         cell: Arc<Cell>,
         mut receiver: Receiver,
         generation: u64,
-        link: OwnedFd,
     ) -> Outcome {
         // Dziecko nigdy nie wiąże portu samo: gniazdo od nadzorcy albo błąd.
         let listener = server::inherited(socket, port)?;
@@ -261,8 +298,16 @@ mod cell {
         tracing::info!(%address, generation, platform = cell.reporter.platform().name(), "serving");
 
         let (stopping, stop) = tokio::sync::oneshot::channel();
+        let inbox = Arc::clone(&cell.inbox);
+        tokio::spawn(Arc::clone(&inbox).follow());
         let following = tokio::spawn(async move {
-            let outcome = stopped(&mut receiver, link).await;
+            let outcome = stopped(&mut receiver, |generation, link| {
+                inbox
+                    .link
+                    .relink(generation, link)
+                    .map_err(|error| error.to_string())
+            })
+            .await;
             let _ = stopping.send(());
             outcome
         });

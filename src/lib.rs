@@ -4,7 +4,8 @@
 //! - [`report`]: źródło raportu, czyli configfs-tsm jądra gościa (SEV-SNP i TDX) albo raport dev
 //!   bez TEE (localnet);
 //! - [`binding`]: klucz TLS tego uruchomienia i powiązanie raportu z nim;
-//! - [`server`]: `POST /quote`, `GET /info` i `GET /healthz` przez HTTPS;
+//! - [`server`]: `POST /quote`, `POST /secrets`, `GET /info` i `GET /healthz` przez HTTPS (tylko
+//!   Linux);
 //! - [`rate`]: limit tempa raportów;
 //! - [`supervisor`]: nadzorca, który trzyma oba porty przez restarty dzieci `serve` i strażnika
 //!   (tylko Linux);
@@ -13,6 +14,8 @@
 //! - [`lease`]: najem komórki, który wiąże `report_data`;
 //! - [`link`]: ramki łącza `serve` ↔ strażnik;
 //! - [`guard_link`]: łącze ze strażnikiem po stronie `serve` (tylko Linux);
+//! - [`inbox`]: skrzynka sekretów `serve`, łącze i klucze ofert razem (tylko Linux);
+//! - [`secrets`]: klucz HPKE oferty i otwarcie pakietu w `serve`;
 //! - [`config`]: ustawienia `AURA_CELL_*` od operatora.
 
 pub mod binding;
@@ -21,11 +24,15 @@ pub mod config;
 pub mod control;
 #[cfg(target_os = "linux")]
 pub mod guard_link;
+#[cfg(target_os = "linux")]
+pub mod inbox;
 pub mod lease;
 pub mod link;
 pub mod rate;
 pub mod ready;
 pub mod report;
+pub mod secrets;
+#[cfg(target_os = "linux")]
 pub mod server;
 #[cfg(target_os = "linux")]
 pub mod supervisor;

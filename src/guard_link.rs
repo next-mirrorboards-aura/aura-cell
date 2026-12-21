@@ -169,12 +169,21 @@ impl GuardLink {
             .clear();
     }
 
-    /// Podaje strażnikowi dostawę `deliver` (jej id nadaje łącze) i czeka na odpowiedź.
-    pub async fn deliver(&self, mut deliver: Deliver) -> Result<Outcome, LinkFailure> {
+    /// Podaje strażnikowi generacji `generation` dostawę `deliver` (jej id nadaje łącze) i czeka
+    /// na odpowiedź. Strażnik innej generacji jej nie dostaje: klucz oferty żyje tyle co jeden
+    /// proces strażnika (AF-Q282), więc pakiet otwarty dla poprzedniego nie trafia do nowego.
+    pub async fn deliver(
+        &self,
+        generation: u64,
+        mut deliver: Deliver,
+    ) -> Result<Outcome, LinkFailure> {
         let _asking = self.asking.lock().await;
         let (link, pending) = {
             let current = self.current.lock().expect("the link lock is not poisoned");
-            let current = current.as_ref().ok_or(LinkFailure::NoGuard)?;
+            let current = current
+                .as_ref()
+                .filter(|current| current.generation == generation)
+                .ok_or(LinkFailure::NoGuard)?;
             (Arc::clone(&current.link), Arc::clone(&current.pending))
         };
 
@@ -296,7 +305,7 @@ mod tests {
         let link = Arc::new(GuardLink::default());
         let mut state = link.state();
         assert_eq!(*state.borrow(), None);
-        assert_eq!(link.deliver(deliver()).await, Err(LinkFailure::NoGuard));
+        assert_eq!(link.deliver(1, deliver()).await, Err(LinkFailure::NoGuard));
 
         let (serve, other) = crate::control::pair().unwrap();
         let answering = guard(
@@ -314,7 +323,7 @@ mod tests {
             GuardStage::AwaitingSecrets
         );
         assert_eq!(
-            link.deliver(deliver()).await,
+            link.deliver(1, deliver()).await,
             Ok(Outcome::Accepted { held: [3; 32] })
         );
 
@@ -339,7 +348,7 @@ mod tests {
             Some(FrameId([7; 16])),
         );
         link.relink(1, serve).unwrap();
-        assert_eq!(link.deliver(deliver()).await, Err(LinkFailure::Unknown));
+        assert_eq!(link.deliver(1, deliver()).await, Err(LinkFailure::Unknown));
     }
 
     /// Strażnik, który padnie w trakcie dostawy, kończy ją od razu wynikiem nieznanym, a stan
@@ -360,7 +369,7 @@ mod tests {
         ready_of(&mut state, 1).await;
 
         let started = tokio::time::Instant::now();
-        assert_eq!(link.deliver(deliver()).await, Err(LinkFailure::Unknown));
+        assert_eq!(link.deliver(1, deliver()).await, Err(LinkFailure::Unknown));
         assert!(
             started.elapsed() < ANSWER_TIMEOUT,
             "{:?}",
@@ -368,13 +377,18 @@ mod tests {
         );
         dying.join().unwrap();
         state.wait_for(Option::is_none).await.unwrap();
-        assert_eq!(link.deliver(deliver()).await, Err(LinkFailure::NoGuard));
+        assert_eq!(link.deliver(1, deliver()).await, Err(LinkFailure::NoGuard));
 
-        // Nowe łącze: nowa generacja.
+        // Nowe łącze: nowa generacja, która nie bierze dostawy poprzedniej.
         let (serve, other) = crate::control::pair().unwrap();
-        let _answering = guard(other, |_| None, None);
+        let _answering = guard(other, |_| Some(Outcome::Accepted { held: [3; 32] }), None);
         link.relink(2, serve).unwrap();
         ready_of(&mut state, 2).await;
+        assert_eq!(link.deliver(1, deliver()).await, Err(LinkFailure::NoGuard));
+        assert_eq!(
+            link.deliver(2, deliver()).await,
+            Ok(Outcome::Accepted { held: [3; 32] })
+        );
     }
 
     /// Nowe łącze zamyka stare: dostawa w locie na starym kończy się od razu wynikiem nieznanym,
@@ -387,7 +401,7 @@ mod tests {
         link.relink(1, serve).unwrap();
         let delivering = {
             let link = Arc::clone(&link);
-            tokio::spawn(async move { link.deliver(deliver()).await })
+            tokio::spawn(async move { link.deliver(1, deliver()).await })
         };
         let mut buffer = [0; MAX_FRAME];
         let old = tokio::task::spawn_blocking(move || {
