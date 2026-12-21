@@ -9,11 +9,13 @@
 //! - [`supervisor`]: nadzorca, który trzyma gniazdo przez restarty części roboczej;
 //! - [`ready`]: sonda operatora, czy port trzyma proces tego kontenera;
 //! - [`lease`]: najem komórki, który wiąże `report_data`;
+//! - [`link`]: ramki łącza `serve` ↔ strażnik;
 //! - [`config`]: ustawienia `AURA_CELL_*` od operatora.
 
 pub mod binding;
 pub mod config;
 pub mod lease;
+pub mod link;
 pub mod rate;
 pub mod ready;
 pub mod report;
