@@ -1,8 +1,8 @@
 #!/bin/sh
 # Klonuje do katalogu sources (musi nie istnieć) każde źródło z image/sources pod jego ścieżką
 # w workspace'ie, w jego commicie, i kończy się błędem, gdy klon ma inny commit. Z drugim
-# argumentem from klonuje źródło ścieżki P z from/P (lokalny klon albo paczka git, dopóki
-# repozytoria źródeł są prywatne), a bez niego z adresu w image/sources; poza adresem nic się nie
+# argumentem from klonuje źródło ścieżki P z from/P (lokalny klon albo paczka git, np. commity
+# jeszcze przed pushem), a bez niego z adresu w image/sources; poza adresem nic się nie
 # zmienia. Katalog sources to potem pierwszy argument image/fetch.sh i image/build.sh. Na tym
 # komputerze potrzeba sh i git. Konfiguracja git tego komputera nie zmienia bajtów checkoutu:
 # końce linii, atrybuty spoza repozytorium i dowiązania są stałe.

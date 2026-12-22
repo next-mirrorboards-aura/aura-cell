@@ -267,8 +267,9 @@ zawsze w `/tmp/tree`, a `vendor/` w `/vendor`. Heavy sprawdza to w każdym przeb
 (`e2e-cell-image`). Nasza budowa bierze źródła z migawki workspace'u i `vendor/` z rejestru.
 Druga to osoba z zewnątrz: w pustym katalogu ma tylko klony komórki i czterech źródeł (bez
 korzenia i mirror.lock), klonuje je `clone.sh`, pobiera `vendor/` z sieci i buduje jako inny
-użytkownik. Obie muszą dać ten sam digest i cały układ OCI. Dopóki repozytoria są prywatne, klony
-są lokalne.
+użytkownik. Obie muszą dać ten sam digest i cały układ OCI. Heavy daje tej osobie klony z migawki (paczki git),
+bo commity źródeł trafiają na GitHub dopiero po zielonym przebiegu; po pushu każdy powtórzy próbę
+z klonami z GitHuba, bez żadnych poświadczeń git.
 
 Commit źródła zmienia digest obrazu, więc `image/sources` trzeba pisać na nowo przy każdej
 migawce, która podbija źródło; krok `cell-sources` heavy jest czerwony w każdej migawce, w której
