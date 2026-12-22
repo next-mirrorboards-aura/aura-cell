@@ -1487,8 +1487,11 @@ dependencies = [
 name = "korea-build"
 version = "0.1.0"
 dependencies = [
+ "buffa",
  "buffa-build",
+ "buffa-descriptor",
  "connectrpc-build",
+ "sha2 0.10.9",
 ]
 
 [[package]]
