@@ -1,7 +1,8 @@
 # aura-cell ma własny korzeń Cargo i własny Cargo.lock, poza workspace'em korzenia (AF-Q226,
-# FW-278): obraz mierzony w atestacji każdy buduje sam z tego publicznego repo do tego samego
-# skrótu, więc repo musi się budować bez reszty workspace'u. Wersje wspólnych zależności są te
-# same co w Cargo.lock korzenia; pilnuje tego krok cell-locks heavy.
+# FW-278): obraz mierzony w atestacji każdy buduje sam do tego samego skrótu z tego publicznego
+# repo i publicznych repozytoriów strażnika, SDK i korei, które przepis obrazu kładzie pod ich
+# ścieżkami w workspace'ie (AF-Q278, droga b'). Wersje wspólnych zależności są te same co
+# w Cargo.lock korzenia; pilnuje tego krok cell-locks heavy.
 [workspace]
 resolver = "3"
 
@@ -20,6 +21,12 @@ path = "src/main.rs"
 # HTTP/1.1 na hyper, TLS przez tokio-rustls i certyfikat klucza efemerycznego z rcgen, wszystko
 # na jednym dostawcy kryptografii rustls (aws-lc-rs), bez ring.
 [dependencies]
+# Strażnik, SDK aury i korea z workspace'u, zależnościami path po ścieżkach workspace'u (AF-Q278,
+# droga b'): obraz kładzie ich publiczne repozytoria pod tymi samymi ścieżkami (image/sources).
+aura-chain-sdk = { path = "../aura-chain-sdk/aura-chain-sdk", features = ["secrets"] }
+aura-guard = { path = "../aura-guard" }
+korea = { path = "../../../../core-libraries/korea/korea/korea" }
+mirrorboards-chain-sdk = { path = "../../../mirrorboards/mirrorboards-chain/mirrorboards-chain-sdk/mirrorboards-chain-sdk" }
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 bech32 = { version = "0.11", default-features = false, features = ["alloc"] }
 bytes = "1"

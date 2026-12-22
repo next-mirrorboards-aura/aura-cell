@@ -12,7 +12,6 @@
 //!   (tylko Linux);
 //! - [`control`]: gniazdo sterujące nadzorca → dziecko z deskryptorami (tylko Linux);
 //! - [`ready`]: sonda operatora, czy porty trzymają procesy tego kontenera, a dzieci żyją;
-//! - [`lease`]: najem komórki, który wiąże `report_data`;
 //! - [`link`]: ramki łącza `serve` ↔ strażnik;
 //! - [`guard_link`]: łącze ze strażnikiem po stronie `serve` (tylko Linux);
 //! - [`inbox`]: skrzynka sekretów `serve`, łącze i klucze ofert razem (tylko Linux);
@@ -27,7 +26,6 @@ pub mod control;
 pub mod guard_link;
 #[cfg(target_os = "linux")]
 pub mod inbox;
-pub mod lease;
 pub mod link;
 pub mod rate;
 pub mod ready;

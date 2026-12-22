@@ -143,7 +143,7 @@ impl GuardLink {
                 Ok(ToServe::Ready(ready)) => {
                     self.state.send_if_modified(|state| match state {
                         Some(linked) if linked.generation == generation => {
-                            linked.ready = Some(ready);
+                            linked.ready = Some(*ready);
                             true
                         }
                         _ => false,
@@ -228,8 +228,10 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::*;
-    use crate::lease::Lease;
+    use aura_chain_sdk::cell::lease::Lease;
+
     use crate::link::{GuardStage, RefusalCode};
+    use crate::secrets::tests::{echo, sender};
 
     const LEASE: &str = "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/1/1/1/akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f";
 
@@ -241,9 +243,9 @@ mod tests {
             issued_at: 1_766_300_000,
             min_height: 5,
             config_hash: [4; 32],
-            sender: [9; 32],
+            sender: sender(),
             hpke: [0x4b; 32],
-            service: "mania/echo".to_owned(),
+            service: echo(),
             lease: Lease::parse(LEASE).unwrap(),
         }
     }
@@ -251,10 +253,10 @@ mod tests {
     fn ready(stage: GuardStage) -> Ready {
         Ready {
             stage,
-            service: "mania/echo".to_owned(),
+            service: echo(),
             config_hash: [4; 32],
             lease: Lease::parse(LEASE).unwrap(),
-            sender: [9; 32],
+            sender: sender(),
             epoch: 1,
         }
     }
@@ -267,7 +269,9 @@ mod tests {
         answer_id: Option<FrameId>,
     ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
-            let frame = link::encode_to_serve(&ToServe::Ready(ready(GuardStage::AwaitingSecrets)));
+            let frame = link::encode_to_serve(&ToServe::Ready(Box::new(ready(
+                GuardStage::AwaitingSecrets,
+            ))));
             rustix::net::send(&guard, &frame, SendFlags::empty()).unwrap();
             let mut buffer = [0; MAX_FRAME];
             while let Ok((_, length)) = rustix::net::recv(&guard, &mut buffer, RecvFlags::empty())
@@ -312,7 +316,7 @@ mod tests {
             other,
             |deliver| {
                 assert_eq!(**deliver.key, [0x5e; 32]);
-                assert_eq!(deliver.service, "mania/echo");
+                assert_eq!(deliver.service, echo());
                 Some(Outcome::Accepted { held: [3; 32] })
             },
             None,
@@ -360,7 +364,8 @@ mod tests {
         let (serve, other) = crate::control::pair().unwrap();
         // Strażnik wypycha stan, bierze dostawę i kończy się bez odpowiedzi.
         let dying = std::thread::spawn(move || {
-            let frame = link::encode_to_serve(&ToServe::Ready(ready(GuardStage::Starting)));
+            let frame =
+                link::encode_to_serve(&ToServe::Ready(Box::new(ready(GuardStage::Starting))));
             rustix::net::send(&other, &frame, SendFlags::empty()).unwrap();
             let mut buffer = [0; MAX_FRAME];
             rustix::net::recv(&other, &mut buffer, RecvFlags::empty()).unwrap();
@@ -422,7 +427,7 @@ mod tests {
         );
 
         // Stary koniec: odczyt po zamknięciu przez `serve` to koniec, zapis już nie dochodzi.
-        let frame = link::encode_to_serve(&ToServe::Ready(ready(GuardStage::Serving)));
+        let frame = link::encode_to_serve(&ToServe::Ready(Box::new(ready(GuardStage::Serving))));
         let _ = rustix::net::send(&old, &frame, SendFlags::NOSIGNAL);
         tokio::task::yield_now().await;
         assert_eq!(
@@ -444,7 +449,7 @@ mod tests {
         for frame in [&[9, 9][..], &[0; MAX_FRAME + 1][..]] {
             rustix::net::send(&other, frame, SendFlags::empty()).unwrap();
         }
-        let frame = link::encode_to_serve(&ToServe::Ready(ready(GuardStage::Serving)));
+        let frame = link::encode_to_serve(&ToServe::Ready(Box::new(ready(GuardStage::Serving))));
         rustix::net::send(&other, &frame, SendFlags::empty()).unwrap();
         assert_eq!(ready_of(&mut state, 3).await.stage, GuardStage::Serving);
     }

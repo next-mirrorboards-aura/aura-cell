@@ -10,6 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use aura_chain_sdk::cell::quote::DEV_MAGIC;
 use thiserror::Error;
 
 /// Katalog raportów configfs-tsm w gościu.
@@ -17,9 +18,6 @@ pub const TSM_REPORT: &str = "/sys/kernel/config/tsm/report";
 
 /// Miejsce montowania configfs.
 pub const CONFIGFS: &str = "/sys/kernel/config";
-
-/// Początek raportu dev; po nim 64 bajty `report_data`.
-pub const DEV_MAGIC: [u8; 4] = *b"DEV\0";
 
 /// Platforma raportu, jak ją podaje pole `tee_platform`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -10,8 +10,8 @@
 //! klucz, gdy bieżącemu zostało mniej niż [`OFFER_MARGIN`]; poprzedni otwiera jeszcze do swojego
 //! końca, więc nadawca, który go właśnie dostał, zdąży.
 //!
-//! Samo otwarcie robi [`Opener`]: przed cięciem K17 S4 (aura-cell z SDK, AF-Q278) tylko atrapa
-//! w testach, w cięciu `aura_chain_sdk::secrets::open_in_cell`.
+//! Samo otwarcie robi [`Opener`]: w komórce `aura_chain_sdk::secrets::open_in_cell`, w testach
+//! atrapa.
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -20,11 +20,11 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::lease::Lease;
-use crate::link::Ready;
+use aura_chain_sdk::cell::lease::Lease;
+use aura_chain_sdk::cell::report_data::Service;
+use aura_chain_sdk::secrets::SenderKey;
 
-/// Zestaw algorytmów HPKE pakietów (FW-209): jedyny, X25519, HKDF-SHA256, AES-256-GCM.
-pub const HPKE_SUITE: u64 = 1;
+use crate::link::Ready;
 
 /// Najdłuższe życie klucza oferty.
 pub const OFFER_LIFETIME: Duration = Duration::from_secs(300);
@@ -40,10 +40,10 @@ pub const MAX_PACKAGE: usize = 4096;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipient {
     pub lease: Lease,
-    pub service: String,
+    pub service: Service,
     pub epoch: u64,
     pub config_hash: [u8; 32],
-    pub sender: [u8; 32],
+    pub sender: SenderKey,
 }
 
 impl Recipient {
@@ -92,8 +92,7 @@ pub trait OfferKey: Send + Sync + fmt::Debug {
     fn open(&self, package: &[u8], recipient: &Recipient) -> Result<Opened, OpenRefusal>;
 }
 
-/// Brak klucza oferty: losowość zawiodła albo komórka nie otwiera pakietów (zastępca strażnika
-/// przed cięciem K17 S4).
+/// Brak klucza oferty: losowość zawiodła.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("no offer key: {0}")]
 pub struct NoKey(pub &'static str);
@@ -233,7 +232,7 @@ pub(crate) mod tests {
             if package[..32] != self.0 {
                 return Err(OpenRefusal("decrypt"));
             }
-            if recipient.service != "mania/echo" {
+            if recipient.service.as_str() != "mania/echo" {
                 return Err(OpenRefusal("recipient"));
             }
             let mut key = Box::new(Zeroizing::new([0; 32]));
@@ -274,13 +273,28 @@ pub(crate) mod tests {
         .concat()
     }
 
+    /// Punkt bazowy Ed25519: klucz nadawcy, który komórka przyjmuje.
+    pub(crate) const SENDER: [u8; 32] = [
+        0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+        0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+        0x66, 0x66,
+    ];
+
+    pub(crate) fn sender() -> SenderKey {
+        SenderKey::from_bytes(SENDER).unwrap()
+    }
+
+    pub(crate) fn echo() -> Service {
+        Service::parse("mania/echo").unwrap()
+    }
+
     pub(crate) fn recipient() -> Recipient {
         Recipient {
             lease: Lease::parse("akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/1/1/1/akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f").unwrap(),
-            service: "mania/echo".to_owned(),
+            service: echo(),
             epoch: 1,
             config_hash: [4; 32],
-            sender: [9; 32],
+            sender: sender(),
         }
     }
 
@@ -410,7 +424,7 @@ pub(crate) mod tests {
         let (first, _) = offers.for_quote(1, now).unwrap();
         let sealed = package(first, [0x5e; 32], 7, 9);
         let other = Recipient {
-            service: "mania/other".to_owned(),
+            service: Service::parse("mania/other").unwrap(),
             ..recipient()
         };
         assert!(matches!(

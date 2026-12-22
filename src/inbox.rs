@@ -6,9 +6,9 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::guard_link::GuardLink;
-use crate::lease::Lease;
 use crate::link::{GuardStage, Ready};
 use crate::secrets::{Offers, Opener};
+use aura_chain_sdk::cell::lease::Lease;
 
 /// Skrzynka sekretów `serve`: łącze ze strażnikiem i klucze ofert.
 #[derive(Debug)]

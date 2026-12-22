@@ -25,7 +25,7 @@ use std::ffi::{OsStr, OsString};
 
 use thiserror::Error;
 
-use crate::lease::{Lease, LeaseError};
+use aura_chain_sdk::cell::lease::{Lease, LeaseError};
 
 /// Skąd komórka bierze raport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,8 +317,10 @@ mod tests {
     /// Najem jest wymagany i ma jedyną formę.
     #[test]
     fn the_lease_is_there_and_of_the_chain() {
-        let vectors: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/report-data.json")).unwrap();
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../aura-chain-sdk/aura/attestation/testdata/report-data.json"
+        ))
+        .unwrap();
         let text = vectors["vectors"][0]["lease_text"].as_str().unwrap();
 
         let lookup = |value: Option<&str>| {

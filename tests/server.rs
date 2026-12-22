@@ -14,24 +14,25 @@ use std::time::Duration;
 
 use std::os::fd::OwnedFd;
 
-use aura_cell::binding::{Binding, SPKI_BYTES, nonce_data, secrets_data, tls_data};
+use aura_cell::binding::Binding;
 use aura_cell::guard_link::GuardLink;
 use aura_cell::inbox::Inbox;
-use aura_cell::lease::Lease;
 use aura_cell::link::{
     self, Deliver, GuardStage, MAX_FRAME, Outcome, Ready, RefusalCode, ToGuard, ToServe,
 };
 use aura_cell::report::{Configfs, Reporter, Tsm};
-use aura_cell::secrets::{
-    HPKE_SUITE, NoKey, OFFER_LIFETIME, OfferKey, OpenRefusal, Opened, Opener, Recipient,
-};
+use aura_cell::secrets::{NoKey, OFFER_LIFETIME, OfferKey, OpenRefusal, Opened, Opener, Recipient};
 use aura_cell::server::{Cell, Limits, listen, serve};
 use aura_cell::source::PodAddresses;
+use aura_chain_sdk::cell::lease::Lease;
+use aura_chain_sdk::cell::report_data::{SPKI_BYTES, Service, nonce_data, secrets_data, tls_data};
+use aura_chain_sdk::secrets::SenderKey;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
+use mirrorboards_chain_sdk::envelope::Suite;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -113,7 +114,7 @@ impl OfferKey for FakeKey {
         if package[..32] != self.0 {
             return Err(OpenRefusal("decrypt"));
         }
-        if recipient.service != SERVICE {
+        if recipient.service.as_str() != SERVICE {
             return Err(OpenRefusal("recipient"));
         }
         let mut key = Box::new(Zeroizing::new([0; 32]));
@@ -140,6 +141,13 @@ impl Opener for FakeOpener {
 /// Usługa strażnika w testach.
 const SERVICE: &str = "mania/echo";
 
+/// Klucz nadawcy w testach: punkt bazowy Ed25519.
+fn sender() -> SenderKey {
+    let mut base = [0x66; 32];
+    base[0] = 0x58;
+    SenderKey::from_bytes(base).unwrap()
+}
+
 /// Klucz stanu w pakietach testów.
 const STATE_KEY: [u8; 32] = [0x5e; 32];
 
@@ -158,10 +166,10 @@ fn package(public: &[u8]) -> Vec<u8> {
 fn ready(stage: GuardStage) -> Ready {
     Ready {
         stage,
-        service: SERVICE.to_owned(),
+        service: Service::parse(SERVICE).unwrap(),
         config_hash: [4; 32],
         lease: lease(),
-        sender: [9; 32],
+        sender: sender(),
         epoch: 1,
     }
 }
@@ -182,7 +190,7 @@ impl FakeGuard {
         let (give, taken) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             let push = |state: &Ready| {
-                let frame = link::encode_to_serve(&ToServe::Ready(state.clone()));
+                let frame = link::encode_to_serve(&ToServe::Ready(Box::new(state.clone())));
                 rustix::net::send(&end, &frame, rustix::net::SendFlags::empty()).unwrap();
             };
             let mut states = states.into_iter();
@@ -244,8 +252,10 @@ fn lease() -> Lease {
 }
 
 fn lease_at(at: usize) -> Lease {
-    let vectors: serde_json::Value =
-        serde_json::from_str(include_str!("report-data.json")).unwrap();
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../aura-chain-sdk/aura/attestation/testdata/report-data.json"
+    ))
+    .unwrap();
     Lease::parse(vectors["vectors"][at]["lease_text"].as_str().unwrap()).unwrap()
 }
 
@@ -999,7 +1009,13 @@ async fn a_report_for_secrets_binds_the_offer_key() {
         decode(&quote["report"]),
         [
             b"DEV\0".as_slice(),
-            &secrets_data(&lease(), SERVICE, HPKE_SUITE, &key, &nonce())
+            &secrets_data(
+                &lease(),
+                &Service::parse(SERVICE).unwrap(),
+                Suite::One,
+                &key,
+                &nonce()
+            )
         ]
         .concat()
     );
@@ -1074,7 +1090,7 @@ async fn a_package_goes_to_the_guard_and_its_proof_comes_back() {
             delivered.epoch,
             &delivered.lease,
         ),
-        (SERVICE, [4; 32], [9; 32], 1, &lease())
+        (SERVICE, [4; 32], sender(), 1, &lease())
     );
 
     // Ten sam pakiet drugi raz: klucz oferty już go otworzył i zginął.

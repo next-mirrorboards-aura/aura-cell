@@ -2,10 +2,10 @@
 //!
 //! - `POST /quote` z `{"nonce": <base64 dokładnie 64 bajtów>, "bind_tls": <bool, domyślnie false>,
 //!   "secrets": <bool, domyślnie false>}` daje `{"report", "cert_chain", "tee_platform",
-//!   "auxblob", "tls_bound"}`; `report_data` raportu to [`crate::binding::nonce_data`] najmu
-//!   komórki i nonce albo, z `bind_tls`, [`crate::binding::tls_data`] najmu, klucza i nonce
-//!   (FW-279). Z `secrets` (domena sekretów, FW-304) `report_data` to
-//!   [`crate::binding::secrets_data`] najmu, usługi strażnika, zestawu [`HPKE_SUITE`], klucza
+//!   "auxblob", "tls_bound"}`; `report_data` raportu to [`nonce_data`] najmu komórki i nonce
+//!   albo, z `bind_tls`, [`tls_data`](aura_chain_sdk::cell::report_data::tls_data) najmu, klucza
+//!   i nonce (FW-279). Z `secrets` (domena sekretów, FW-304) `report_data` to [`secrets_data`]
+//!   najmu, usługi strażnika, zestawu [`Suite::One`], klucza
 //!   oferty i nonce, a odpowiedź niesie jeszcze `"hpke_key"` (base64) i `"expires_in"` (sekundy
 //!   życia klucza). `bind_tls` i `secrets` razem to 400. Nieznane pola to 400. Odpowiedź nie niesie
 //!   najmu: klient bierze go z własnego zapytania albo z łańcucha.
@@ -56,14 +56,17 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
-use crate::binding::{Binding, BindingError, nonce_data, secrets_data};
+use aura_chain_sdk::cell::lease::Lease;
+use aura_chain_sdk::cell::report_data::{nonce_data, secrets_data};
+use mirrorboards_chain_sdk::envelope::Suite;
+
+use crate::binding::{Binding, BindingError};
 use crate::guard_link::LinkFailure;
 use crate::inbox::{Inbox, Unavailable};
-use crate::lease::Lease;
 use crate::link::{Deliver, FrameId, Outcome, RefusalCode};
 use crate::rate::{Bucket, REPORT_BURST, REPORTS_PER_SECOND};
 use crate::report::Reporter;
-use crate::secrets::{HPKE_SUITE, MAX_PACKAGE, Recipient};
+use crate::secrets::{MAX_PACKAGE, Recipient};
 use crate::source::{PodAddresses, Rates, Shares, Source};
 
 /// Wersja protokołu w `/info`: 6 od najmu w `report_data`; 5 to `report_data` ze znacznikiem
@@ -470,7 +473,7 @@ async fn quote(
                     return text(StatusCode::SERVICE_UNAVAILABLE, "no offer key");
                 }
             };
-            let report_data = secrets_data(&cell.lease, &ready.service, HPKE_SUITE, &key, &nonce);
+            let report_data = secrets_data(&cell.lease, &ready.service, Suite::One, &key, &nonce);
             (report_data, Some((key, left)))
         }
     };

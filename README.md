@@ -113,8 +113,9 @@ z najmu (open.typ w aura-spec). Do tego czasu raporty SNP i TDX są odrzucane.
 Nonce, który wybrał dzwoniący, trafia do raportu tylko pod znacznikiem `nonce`. Raport bez
 wiązania nie przejdzie więc za wiązanie klucza, którego komórka nie ma, nawet gdy dzwoniący poda
 jako nonce wiązanie swojego klucza z cudzym nonce. Weryfikator liczy `report_data` sam z tego, co
-sprawdza, a pole `tls_bound` odpowiedzi nic nie dowodzi. Wektory znane (wejście → `report_data`)
-są w `tests/report-data.json`. Weryfikator SDK Go ma ich kopię i sprawdza, że jest taka sama.
+sprawdza, a pole `tls_bound` odpowiedzi nic nie dowodzi. Najem i `report_data` komórka liczy
+funkcjami SDK aury (`aura_chain_sdk::cell`), tymi samymi, które sprawdza weryfikator, na wektorach
+znanych SDK (`aura/attestation/testdata/report-data.json`).
 Brama providera nie przyjmuje `bind_tls` od klienta z zewnątrz: przez proxy API servera klient
 nie widzi uzgodnienia TLS komórki, więc wiązania nie sprawdzi.
 
@@ -265,5 +266,4 @@ generacji, przerwy rosnące przy szybkich awariach, `oom_score_adj` i nieczyteln
 sonda startu), łącze ze strażnikiem na Linuksie (stan, odpowiedź po id, koniec łącza, nowa
 generacja), klucze ofert (jeden pakiet, generacja, czas życia), serwer przez prawdziwy TLS na
 Linuksie z klientem, który przypina klucz jak weryfikator, z domeną sekretów na atrapie strażnika
-i atrapie klucza oferty, oraz `report_data` z wektorami znanymi FW-279
-(`tests/report-data.json`).
+i atrapie klucza oferty, oraz `report_data` z najmami wektorów znanych FW-279 z SDK aury.

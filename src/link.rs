@@ -12,7 +12,9 @@
 //!
 //! Ramka: `u8` [`VERSION`] ‖ `u8` rodzaj ‖ treść, wszystkie liczby big-endian, najwyżej
 //! [`MAX_FRAME`] bajtów. Czytanie jest ścisłe: nieznana wersja, rodzaj albo wynik, zła długość,
-//! bajty po treści, tekst spoza UTF-8 i najem spoza jego jedynej formy to [`LinkError`].
+//! bajty po treści, tekst spoza UTF-8, najem spoza jego jedynej formy, nazwa, która nie jest
+//! nazwą usługi (FW-101), i klucz nadawcy, którego komórka nie przyjmuje, to [`LinkError`].
+//! Najem, usługa i klucz nadawcy mają typy SDK aury, te same, którymi `serve` otwiera pakiet.
 //!
 //! | rodzaj | kierunek | treść |
 //! |---|---|---|
@@ -20,10 +22,11 @@
 //! | 2 `Answer` | strażnik → `serve` | id (16 B) ‖ u8 wynik ‖ dowód trzymania (32 B) albo u8 kod ‖ u16 długość ‖ tekst odmowy |
 //! | 3 `Ready` | strażnik → `serve` | u8 stan ‖ u8 długość ‖ usługa ‖ skrót (32 B) ‖ u16 długość ‖ najem ‖ nadawca (32 B) ‖ u64 epoka |
 
+use aura_chain_sdk::cell::lease::Lease;
+use aura_chain_sdk::cell::report_data::Service;
+use aura_chain_sdk::secrets::SenderKey;
 use thiserror::Error;
 use zeroize::Zeroizing;
-
-use crate::lease::Lease;
 
 /// Wersja ramek łącza.
 pub const VERSION: u8 = 1;
@@ -77,11 +80,11 @@ pub struct Deliver {
     /// Skrót jawnej konfiguracji strażnika odbiorcy.
     pub config_hash: [u8; 32],
     /// Klucz nadawcy, którego podpis odbiorca przyjął (Ed25519).
-    pub sender: [u8; 32],
+    pub sender: SenderKey,
     /// Klucz HPKE komórki, którym `serve` otworzył pakiet.
     pub hpke: [u8; 32],
-    /// Pełna nazwa usługi odbiorcy, najwyżej [`MAX_SERVICE`] bajtów.
-    pub service: String,
+    /// Pełna nazwa usługi odbiorcy.
+    pub service: Service,
     /// Najem odbiorcy.
     pub lease: Lease,
 }
@@ -219,14 +222,14 @@ impl GuardStage {
 pub struct Ready {
     /// Stan strażnika.
     pub stage: GuardStage,
-    /// Pełna nazwa usługi za strażnikiem (FW-101), najwyżej [`MAX_SERVICE`] bajtów.
-    pub service: String,
+    /// Pełna nazwa usługi za strażnikiem (FW-101).
+    pub service: Service,
     /// Skrót jawnej konfiguracji strażnika (FW-306).
     pub config_hash: [u8; 32],
     /// Najem, który strażnik czyta z `AURA_CELL_LEASE`.
     pub lease: Lease,
     /// Klucz podpisu nadawcy sekretów (Ed25519).
-    pub sender: [u8; 32],
+    pub sender: SenderKey,
     /// Epoka klucza pakietów sekretów (FW-208).
     pub epoch: u64,
 }
@@ -243,8 +246,9 @@ pub enum ToGuard {
 pub enum ToServe {
     /// Odpowiedź na dostawę.
     Answer(Answer),
-    /// Stan i dane strażnika.
-    Ready(Ready),
+    /// Stan i dane strażnika; na stercie, bo klucz nadawcy z punktem krzywej jest kilka razy
+    /// większy od odpowiedzi.
+    Ready(Box<Ready>),
 }
 
 /// Ramka, której łącze nie przyjmuje.
@@ -267,10 +271,6 @@ pub enum LinkError {
 /// Bajty ramki do strażnika; bufor z kluczem stanu jest czyszczony przy zwolnieniu.
 pub fn encode_to_guard(frame: &ToGuard) -> Zeroizing<Vec<u8>> {
     let ToGuard::Deliver(deliver) = frame;
-    assert!(
-        deliver.service.len() <= MAX_SERVICE,
-        "the name of a service has at most {MAX_SERVICE} bytes"
-    );
     // Pojemność z góry: bufor z kluczem nie rośnie, więc nie zostawia kopii przy realokacji.
     let mut out = Zeroizing::new(Vec::with_capacity(MAX_FRAME));
     out.extend_from_slice(&[VERSION, DELIVER]);
@@ -280,7 +280,7 @@ pub fn encode_to_guard(frame: &ToGuard) -> Zeroizing<Vec<u8>> {
     out.extend_from_slice(&deliver.issued_at.to_be_bytes());
     out.extend_from_slice(&deliver.min_height.to_be_bytes());
     out.extend_from_slice(&deliver.config_hash);
-    out.extend_from_slice(&deliver.sender);
+    out.extend_from_slice(&deliver.sender.to_bytes());
     out.extend_from_slice(&deliver.hpke);
     put_service(&mut out, &deliver.service);
     put_lease(&mut out, &deliver.lease);
@@ -288,9 +288,10 @@ pub fn encode_to_guard(frame: &ToGuard) -> Zeroizing<Vec<u8>> {
     out
 }
 
-fn put_service(out: &mut Vec<u8>, service: &str) {
-    out.push(u8::try_from(service.len()).expect("at most MAX_SERVICE"));
-    out.extend_from_slice(service.as_bytes());
+fn put_service(out: &mut Vec<u8>, service: &Service) {
+    let name = service.as_str();
+    out.push(u8::try_from(name.len()).expect("a service name has at most MAX_SERVICE bytes"));
+    out.extend_from_slice(name.as_bytes());
 }
 
 fn put_lease(out: &mut Vec<u8>, lease: &Lease) {
@@ -333,15 +334,11 @@ pub fn encode_to_serve(frame: &ToServe) -> Vec<u8> {
             }
         }
         ToServe::Ready(ready) => {
-            assert!(
-                ready.service.len() <= MAX_SERVICE,
-                "the name of a service has at most {MAX_SERVICE} bytes"
-            );
             out.extend_from_slice(&[VERSION, READY, ready.stage.byte()]);
             put_service(&mut out, &ready.service);
             out.extend_from_slice(&ready.config_hash);
             put_lease(&mut out, &ready.lease);
-            out.extend_from_slice(&ready.sender);
+            out.extend_from_slice(&ready.sender.to_bytes());
             out.extend_from_slice(&ready.epoch.to_be_bytes());
         }
     }
@@ -364,7 +361,7 @@ pub fn decode_to_guard(bytes: &[u8]) -> Result<ToGuard, LinkError> {
                 issued_at: reader.u64()?,
                 min_height: reader.u64()?,
                 config_hash: reader.array()?,
-                sender: reader.array()?,
+                sender: reader.sender()?,
                 hpke: reader.array()?,
                 service: reader.service()?,
                 lease: reader.lease()?,
@@ -409,14 +406,14 @@ pub fn decode_to_serve(bytes: &[u8]) -> Result<ToServe, LinkError> {
             let service = reader.service()?;
             let config_hash = reader.array()?;
             let lease = reader.lease()?;
-            ToServe::Ready(Ready {
+            ToServe::Ready(Box::new(Ready {
                 stage,
                 service,
                 config_hash,
                 lease,
-                sender: reader.array()?,
+                sender: reader.sender()?,
                 epoch: reader.u64()?,
-            })
+            }))
         }
         kind => return Err(LinkError::Kind(kind)),
     };
@@ -482,13 +479,20 @@ impl<'a> Reader<'a> {
             .map_err(|_| LinkError::Malformed("a text not in UTF-8"))
     }
 
-    /// Nazwa usługi: u8 długość od 1 do [`MAX_SERVICE`] ‖ UTF-8.
-    fn service(&mut self) -> Result<String, LinkError> {
+    /// Nazwa usługi: u8 długość od 1 do [`MAX_SERVICE`] ‖ nazwa usługi (FW-101).
+    fn service(&mut self) -> Result<Service, LinkError> {
         let length = usize::from(self.u8()?);
         if length == 0 || length > MAX_SERVICE {
             return Err(LinkError::Malformed("a service name of 1 to 65 bytes"));
         }
-        self.text(length)
+        Service::parse(&self.text(length)?)
+            .map_err(|_| LinkError::Malformed("not the name of a service"))
+    }
+
+    /// Klucz nadawcy: 32 bajty punktu, który komórka przyjmuje.
+    fn sender(&mut self) -> Result<SenderKey, LinkError> {
+        SenderKey::from_bytes(self.array()?)
+            .map_err(|_| LinkError::Malformed("a sender key the cell does not take"))
     }
 
     /// Najem: u16 długość ‖ jedyna forma najmu.
@@ -510,8 +514,13 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secrets::tests::{SENDER, sender};
 
     const LEASE: &str = "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/1/1/1/akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f";
+
+    fn service(name: &str) -> Service {
+        Service::parse(name).unwrap()
+    }
 
     fn deliver() -> ToGuard {
         ToGuard::Deliver(Deliver {
@@ -521,9 +530,9 @@ mod tests {
             issued_at: 1_766_300_000,
             min_height: 42,
             config_hash: [4; 32],
-            sender: [9; 32],
+            sender: sender(),
             hpke: [0x4b; 32],
-            service: "mania/echo".to_owned(),
+            service: service("mania/echo"),
             lease: Lease::parse(LEASE).unwrap(),
         })
     }
@@ -531,10 +540,10 @@ mod tests {
     fn ready() -> Ready {
         Ready {
             stage: GuardStage::Starting,
-            service: "mania/echo".to_owned(),
+            service: service("mania/echo"),
             config_hash: [4; 32],
             lease: Lease::parse(LEASE).unwrap(),
-            sender: [9; 32],
+            sender: sender(),
             epoch: 7,
         }
     }
@@ -551,7 +560,7 @@ mod tests {
         want.extend_from_slice(&1_766_300_000_u64.to_be_bytes());
         want.extend_from_slice(&42_u64.to_be_bytes());
         want.extend_from_slice(&[4; 32]);
-        want.extend_from_slice(&[9; 32]);
+        want.extend_from_slice(&SENDER);
         want.extend_from_slice(&[0x4b; 32]);
         want.push(10);
         want.extend_from_slice(b"mania/echo");
@@ -584,7 +593,7 @@ mod tests {
                     text: "the guard is starting".to_owned(),
                 },
             }),
-            ToServe::Ready(ready()),
+            ToServe::Ready(Box::new(ready())),
         ];
         for frame in frames {
             assert_eq!(decode_to_serve(&encode_to_serve(&frame)).unwrap(), frame);
@@ -595,7 +604,7 @@ mod tests {
             GuardStage::Serving,
             GuardStage::Refusing,
         ] {
-            let frame = ToServe::Ready(Ready { stage, ..ready() });
+            let frame = ToServe::Ready(Box::new(Ready { stage, ..ready() }));
             assert_eq!(decode_to_serve(&encode_to_serve(&frame)).unwrap(), frame);
         }
 
@@ -620,13 +629,18 @@ mod tests {
     /// polami (adresy po 255 B, numery po 20 i 10 cyfr) oraz odmowa z najdłuższym tekstem.
     #[test]
     fn the_largest_frames_fit() {
-        let service = format!("{}/{}", "a".repeat(32), "a".repeat(32));
-        let frame = encode_to_serve(&ToServe::Ready(Ready { service, ..ready() }));
+        let longest = service(&format!("{}/{}", "a".repeat(32), "a".repeat(32)));
+        let frame = encode_to_serve(&ToServe::Ready(Box::new(Ready {
+            service: longest.clone(),
+            ..ready()
+        })));
         let largest_lease = 255 + 1 + 20 + 1 + 10 + 1 + 10 + 1 + 255;
         assert!(frame.len() - LEASE.len() + largest_lease <= MAX_FRAME);
         let ToGuard::Deliver(deliver) = deliver();
-        let service = format!("{}/{}", "a".repeat(32), "a".repeat(32));
-        let frame = encode_to_guard(&ToGuard::Deliver(Deliver { service, ..deliver }));
+        let frame = encode_to_guard(&ToGuard::Deliver(Deliver {
+            service: longest,
+            ..deliver
+        }));
         assert!(frame.len() - LEASE.len() + largest_lease <= MAX_FRAME);
         let refused = ToServe::Answer(Answer {
             id: FrameId([2; 16]),
@@ -639,12 +653,13 @@ mod tests {
     }
 
     /// Ramka, której łącze nie przyjmuje, ma nazwany powód: zła wersja, rodzaj spoza kierunku,
-    /// brak bajtów, bajty po treści, nieznany wynik, kod i stan, zła długość nazwy, tekst spoza
-    /// UTF-8, najem spoza jedynej formy i ramka za długa.
+    /// brak bajtów, bajty po treści, nieznany wynik, kod i stan, zła długość nazwy, nazwa, która
+    /// nie jest nazwą usługi, tekst spoza UTF-8, najem spoza jedynej formy, klucz nadawcy małego
+    /// rzędu i ramka za długa.
     #[test]
     fn a_frame_out_of_its_form_is_refused() {
         let delivered = encode_to_guard(&deliver()).to_vec();
-        let ready = encode_to_serve(&ToServe::Ready(ready()));
+        let ready = encode_to_serve(&ToServe::Ready(Box::new(ready())));
         let refused = encode_to_serve(&ToServe::Answer(Answer {
             id: FrameId([2; 16]),
             outcome: Outcome::Refused {
@@ -711,6 +726,28 @@ mod tests {
             decode_to_serve(&with(&ready, 3, 66)),
             Err(LinkError::Malformed(_))
         ));
+        // Nazwa z wielką literą: `Mania/echo`.
+        assert_eq!(ready[4..14], *b"mania/echo");
+        assert_eq!(
+            decode_to_serve(&with(&ready, 4, b'M')),
+            Err(LinkError::Malformed("not the name of a service"))
+        );
+        // Klucz nadawcy: punkt neutralny (małego rzędu) w stanie i w dostawie.
+        let identity = |bytes: &[u8], at: usize| {
+            let mut bytes = bytes.to_vec();
+            assert_eq!(bytes[at..at + 32], SENDER);
+            bytes[at..at + 32].copy_from_slice(&[[1].as_slice(), &[0; 31]].concat());
+            bytes
+        };
+        let refused_sender = LinkError::Malformed("a sender key the cell does not take");
+        assert_eq!(
+            decode_to_serve(&identity(&ready, ready.len() - 40)).unwrap_err(),
+            refused_sender
+        );
+        assert_eq!(
+            decode_to_guard(&identity(&delivered, 2 + 16 + 32 + 24 + 32)).unwrap_err(),
+            refused_sender
+        );
         // Najem z zerem wiodącym w dseq.
         let at = ready
             .windows(3)

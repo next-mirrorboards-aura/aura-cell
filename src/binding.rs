@@ -3,8 +3,9 @@
 //! Komórka przy starcie tworzy klucz ECDSA P-384, którego nigdy nie zapisuje, i certyfikat
 //! podpisany nim samym.
 //!
-//! `report_data` raportu zawsze ma znacznik rodzaju i najem komórki (FW-279): bez `bind_tls` to
-//! [`nonce_data`], SHA-512(`aura-cell/v1/nonce` ‖ najem ‖ nonce), a z `bind_tls` [`tls_data`],
+//! `report_data` raportu zawsze ma znacznik rodzaju i najem komórki (FW-279), według funkcji SDK
+//! aury: bez `bind_tls` to [`nonce_data`](aura_chain_sdk::cell::report_data::nonce_data),
+//! SHA-512(`aura-cell/v1/nonce` ‖ najem ‖ nonce), a z `bind_tls` [`tls_data`],
 //! SHA-512(`aura-cell/v1/tls` ‖ najem ‖ SubjectPublicKeyInfo w DER ‖ nonce), z najmem
 //! w kodowaniu [`Lease::encode`]. Kto zna nonce, wie więc z raportu z `bind_tls`, że klucz TLS
 //! jest w zaświadczonej maszynie, a raportu bez `bind_tls` nie da się podać za wiązanie: nonce,
@@ -17,15 +18,14 @@
 //! 99991231235959Z, czyli brak daty końca według RFC 5280 4.1.2.5) i nie jest odnawiany: klucz
 //! żyje tyle co proces.
 
+use aura_chain_sdk::cell::lease::Lease;
+use aura_chain_sdk::cell::report_data::{SPKI_BYTES, tls_data};
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyPair,
     KeyUsagePurpose, PKCS_ECDSA_P384_SHA384, PublicKeyData,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use sha2::{Digest, Sha512};
-
-use crate::lease::Lease;
 use thiserror::Error;
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
 
@@ -39,9 +39,6 @@ pub enum BindingError {
     #[error("a SubjectPublicKeyInfo of {0} bytes, not the {SPKI_BYTES} of a P-384 key")]
     Spki(usize),
 }
-
-/// Długość SubjectPublicKeyInfo klucza P-384 w DER: klucza TLS każdej komórki.
-pub const SPKI_BYTES: usize = 120;
 
 /// Klucz TLS tego uruchomienia z certyfikatem.
 pub struct Binding {
@@ -122,67 +119,6 @@ impl Binding {
     }
 }
 
-/// Znacznik `report_data` raportu bez wiązania z TLS (FW-279).
-pub const NONCE_TAG: &[u8] = b"aura-cell/v1/nonce";
-
-/// Znacznik `report_data` raportu związanego z kluczem TLS (FW-279).
-pub const TLS_TAG: &[u8] = b"aura-cell/v1/tls";
-
-/// Znacznik `report_data` raportu związanego z kluczem HPKE, którym komórka przyjmuje sekrety
-/// usługi (FW-304).
-pub const SECRETS_TAG: &[u8] = b"aura-cell/v1/secrets";
-
-/// `report_data` raportu komórki najmu `lease`, która przyjmuje sekrety usługi `service` (nazwa
-/// łańcucha Mirrorboards według FW-101, np. `mania/echo`, najwyżej 65 bajtów) kluczem HPKE
-/// `hpke_key` (X25519) zestawu algorytmów `suite` (FW-209): SHA-512([`SECRETS_TAG`] ‖ najem ‖
-/// u8 len(service) ‖ service ‖ u64be suite ‖ `hpke_key` ‖ `nonce`). Najem i usługa niosą własne
-/// długości, a reszta ma stałe, więc złożenie jest jednoznaczne. Te same bajty liczy
-/// `attestation.SecretsData` SDK Go i moduł `cell` SDK aury w Rust.
-pub fn secrets_data(
-    lease: &Lease,
-    service: &str,
-    suite: u64,
-    hpke_key: &[u8; 32],
-    nonce: &[u8; 64],
-) -> [u8; 64] {
-    let length = u8::try_from(service.len()).expect("the name of a service of at most 65 bytes");
-
-    let mut hash = Sha512::new();
-    hash.update(SECRETS_TAG);
-    hash.update(lease.encode());
-    hash.update([length]);
-    hash.update(service.as_bytes());
-    hash.update(suite.to_be_bytes());
-    hash.update(hpke_key);
-    hash.update(nonce);
-
-    hash.finalize().into()
-}
-
-/// `report_data` raportu komórki najmu `lease` bez wiązania z TLS: SHA-512([`NONCE_TAG`] ‖
-/// najem ‖ `nonce`).
-pub fn nonce_data(lease: &Lease, nonce: &[u8; 64]) -> [u8; 64] {
-    let mut hash = Sha512::new();
-    hash.update(NONCE_TAG);
-    hash.update(lease.encode());
-    hash.update(nonce);
-
-    hash.finalize().into()
-}
-
-/// `report_data` raportu komórki najmu `lease` związanego z kluczem: SHA-512([`TLS_TAG`] ‖ najem
-/// ‖ `spki` ‖ `nonce`). Najem niesie własne długości, SPKI klucza P-384 ma zawsze [`SPKI_BYTES`]
-/// bajtów, a nonce 64, więc złożenie jest jednoznaczne.
-pub fn tls_data(lease: &Lease, spki: &[u8; SPKI_BYTES], nonce: &[u8; 64]) -> [u8; 64] {
-    let mut hash = Sha512::new();
-    hash.update(TLS_TAG);
-    hash.update(lease.encode());
-    hash.update(spki);
-    hash.update(nonce);
-
-    hash.finalize().into()
-}
-
 /// 9999-12-31 23:59:59 UTC: brak daty końca certyfikatu (RFC 5280 4.1.2.5).
 fn no_end() -> OffsetDateTime {
     let day = Date::from_calendar_date(9999, Month::December, 31).expect("a calendar date");
@@ -225,50 +161,11 @@ mod tests {
         );
     }
 
-    fn hex(text: &str) -> Vec<u8> {
-        (0..text.len())
-            .step_by(2)
-            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
-            .collect()
-    }
-
-    /// Wektory FW-279, te same, które sprawdza weryfikator SDK Go (jego kopia pliku musi być
-    /// taka sama).
-    #[test]
-    fn the_report_data_is_that_of_the_known_vectors() {
-        let vectors: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/report-data.json")).unwrap();
-        let vectors = vectors["vectors"].as_array().unwrap();
-        assert_eq!(vectors.len(), 9);
-        for vector in vectors {
-            let lease = Lease::parse(vector["lease_text"].as_str().unwrap()).unwrap();
-            let nonce: [u8; 64] = hex(vector["nonce"].as_str().unwrap()).try_into().unwrap();
-            let want = hex(vector["report_data"].as_str().unwrap());
-            let got = match vector["kind"].as_str().unwrap() {
-                "nonce" => nonce_data(&lease, &nonce),
-                "tls" => tls_data(
-                    &lease,
-                    &hex(vector["spki"].as_str().unwrap()).try_into().unwrap(),
-                    &nonce,
-                ),
-                "secrets" => secrets_data(
-                    &lease,
-                    vector["service"].as_str().unwrap(),
-                    vector["suite"].as_u64().unwrap(),
-                    &hex(vector["hpke_key"].as_str().unwrap())
-                        .try_into()
-                        .unwrap(),
-                    &nonce,
-                ),
-                kind => panic!("a vector of kind {kind}"),
-            };
-            assert_eq!(got.as_slice(), want.as_slice(), "{vector}");
-        }
-    }
-
     fn lease(at: usize) -> Lease {
-        let vectors: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/report-data.json")).unwrap();
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../aura-chain-sdk/aura/attestation/testdata/report-data.json"
+        ))
+        .unwrap();
         Lease::parse(vectors["vectors"][at]["lease_text"].as_str().unwrap()).unwrap()
     }
 
@@ -280,26 +177,6 @@ mod tests {
         assert_eq!(
             binding.bound(&lease, &nonce),
             tls_data(&lease, binding.spki(), &nonce)
-        );
-        assert_ne!(
-            tls_data(&lease, &[1; SPKI_BYTES], &nonce),
-            tls_data(&lease, &[2; SPKI_BYTES], &nonce)
-        );
-    }
-
-    /// Raport komórki jednego najmu nie jest raportem innego, w obu rodzajach.
-    #[test]
-    fn the_report_data_of_another_lease_is_another() {
-        let nonce = [9; 64];
-        let (one, other) = (lease(0), lease(2));
-        assert_ne!(nonce_data(&one, &nonce), nonce_data(&other, &nonce));
-        assert_ne!(
-            tls_data(&one, &[7; 120], &nonce),
-            tls_data(&other, &[7; 120], &nonce)
-        );
-        assert_ne!(
-            secrets_data(&one, "mania/echo", 1, &[7; 32], &nonce),
-            secrets_data(&other, "mania/echo", 1, &[7; 32], &nonce)
         );
     }
 }
