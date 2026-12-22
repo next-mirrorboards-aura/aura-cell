@@ -137,6 +137,9 @@ pub enum RefusalCode {
 }
 
 impl RefusalCode {
+    /// Wszystkie kody.
+    pub const ALL: [Self; 3] = [Self::IssuedLater, Self::KeyHeld, Self::NotForThisGuard];
+
     /// Nazwa kodu w odpowiedzi `/secrets`.
     pub fn name(self) -> &'static str {
         match self {

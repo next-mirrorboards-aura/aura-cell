@@ -21,7 +21,9 @@ use aura_cell::link::{
     self, Deliver, GuardStage, MAX_FRAME, Outcome, Ready, RefusalCode, ToGuard, ToServe,
 };
 use aura_cell::report::{Configfs, Reporter, Tsm};
-use aura_cell::secrets::{OFFER_LIFETIME, OfferKey, OpenRefusal, Opened, Opener, Recipient};
+use aura_cell::secrets::{
+    OFFER_LIFETIME, OfferKey, OpenRefusal, Opened, Opener, Package, Recipient,
+};
 use aura_cell::server::{Cell, Limits, listen, serve};
 use aura_cell::source::PodAddresses;
 use aura_chain_sdk::cell::lease::Lease;
@@ -112,12 +114,12 @@ impl OfferKey for FakeKey {
     fn open(&self, package: &[u8], recipient: &Recipient) -> Result<Opened, OpenRefusal> {
         let package: &[u8; 80] = package
             .try_into()
-            .map_err(|_| OpenRefusal::Kept("format"))?;
+            .map_err(|_| OpenRefusal::Kept(Package::Format))?;
         if package[..32] != self.0 {
-            return Err(OpenRefusal::Kept("decrypt"));
+            return Err(OpenRefusal::Kept(Package::Decrypt));
         }
         if recipient.service.as_str() != SERVICE {
-            return Err(OpenRefusal::Kept("recipient"));
+            return Err(OpenRefusal::Kept(Package::RecipientGuard));
         }
         let mut key = Box::new(Zeroizing::new([0; 32]));
         key.copy_from_slice(&package[32..64]);

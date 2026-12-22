@@ -81,23 +81,87 @@ impl fmt::Debug for Opened {
     }
 }
 
+/// Powód, dla którego pakiet się nie otwiera: zamknięty zbiór nazw odpowiedzi `/secrets`
+/// (kontrakt dostawy w SDK, testdata/cell/delivery.json, razem z kodami strażnika).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Package {
+    /// Brak klucza oferty tej generacji: nowy raport.
+    NoOffer,
+    /// Pakiet nie ma kształtu pakietu.
+    Format,
+    /// Inna epoka klucza.
+    Epoch,
+    /// Pakiet nie od nadawcy, którego komórka bierze.
+    Sender,
+    /// Podpis się nie zgadza.
+    Signature,
+    /// Pakiet do innego klucza oferty: inny przebieg albo stara oferta (przejściowe).
+    RecipientKey,
+    /// Pakiet dla innego najmu, usługi albo konfiguracji strażnika (trwałe).
+    RecipientGuard,
+    /// Pakiet nie otwiera się kluczem oferty.
+    Decrypt,
+    /// Treść to nie sekrety.
+    Content,
+    /// Sekrety to nie sam klucz stanu.
+    NotAStateKey,
+}
+
+impl Package {
+    /// Wszystkie powody.
+    pub const ALL: [Self; 10] = [
+        Self::NoOffer,
+        Self::Format,
+        Self::Epoch,
+        Self::Sender,
+        Self::Signature,
+        Self::RecipientKey,
+        Self::RecipientGuard,
+        Self::Decrypt,
+        Self::Content,
+        Self::NotAStateKey,
+    ];
+
+    /// Nazwa w odpowiedzi `/secrets`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NoOffer => "no_offer",
+            Self::Format => "format",
+            Self::Epoch => "epoch",
+            Self::Sender => "sender",
+            Self::Signature => "signature",
+            Self::RecipientKey => "recipient_key",
+            Self::RecipientGuard => "recipient_guard",
+            Self::Decrypt => "decrypt",
+            Self::Content => "content",
+            Self::NotAStateKey => "not_a_state_key",
+        }
+    }
+}
+
+impl fmt::Display for Package {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.name())
+    }
+}
+
 /// Pakiet, który się nie otwiera; nazwa idzie w odpowiedzi `/secrets`, bez treści.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum OpenRefusal {
     /// Klucz oferty zostaje: pakiet go nie zużył (inny klucz, odbiorca, podpis…).
     #[error("the package does not open: {0}")]
-    Kept(&'static str),
+    Kept(Package),
     /// Klucz oferty otworzył pakiet i przepadł, ale treść nie jest kluczem stanu: [`Offers`]
     /// zapomina klucz, którego nie ma już czym otworzyć.
     #[error("the package opens, but it is not a state key: {0}")]
-    Spent(&'static str),
+    Spent(Package),
 }
 
 impl OpenRefusal {
     /// Nazwa odmowy w odpowiedzi `/secrets`.
     pub fn name(self) -> &'static str {
         match self {
-            Self::Kept(name) | Self::Spent(name) => name,
+            Self::Kept(why) | Self::Spent(why) => why.name(),
         }
     }
 }
@@ -162,7 +226,7 @@ impl OfferKey for CellKey {
             .secret
             .lock()
             .expect("the offer key lock is not poisoned");
-        let secret = slot.take().ok_or(OpenRefusal::Kept("no_offer"))?;
+        let secret = slot.take().ok_or(OpenRefusal::Kept(Package::NoOffer))?;
         let for_cell = secrets::Recipient {
             lease: &recipient.lease,
             service: &recipient.service,
@@ -174,7 +238,7 @@ impl OfferKey for CellKey {
             Ok(delivered) => {
                 let key = delivered
                     .into_state_key()
-                    .map_err(|_| OpenRefusal::Spent("not_a_state_key"))?;
+                    .map_err(|_| OpenRefusal::Spent(Package::NotAStateKey))?;
                 Ok(Opened {
                     key: key.key,
                     issued_at: key.terms.issued_at,
@@ -184,13 +248,14 @@ impl OfferKey for CellKey {
             Err(Refused { error, hpke }) => {
                 *slot = Some(hpke);
                 Err(OpenRefusal::Kept(match error {
-                    OpenError::Envelope(_) => "format",
-                    OpenError::Epoch { .. } => "epoch",
-                    OpenError::Sender => "sender",
-                    OpenError::Signature => "signature",
-                    OpenError::Recipient(_) => "recipient",
-                    OpenError::Decrypt => "decrypt",
-                    OpenError::Content => "content",
+                    OpenError::Envelope(_) => Package::Format,
+                    OpenError::Epoch { .. } => Package::Epoch,
+                    OpenError::Sender => Package::Sender,
+                    OpenError::Signature => Package::Signature,
+                    OpenError::Recipient("key") => Package::RecipientKey,
+                    OpenError::Recipient(_) => Package::RecipientGuard,
+                    OpenError::Decrypt => Package::Decrypt,
+                    OpenError::Content => Package::Content,
                 }))
             }
         }
@@ -279,7 +344,7 @@ impl Offers {
     ) -> Result<(Opened, [u8; 32]), OpenRefusal> {
         let mut keys = self.keys.lock().expect("the offers lock is not poisoned");
         prune(&mut keys, generation, now);
-        let mut refusal = OpenRefusal::Kept("no_offer");
+        let mut refusal = OpenRefusal::Kept(Package::NoOffer);
         for index in (0..keys.len()).rev() {
             if keys[index].generation != generation {
                 continue;
@@ -316,6 +381,29 @@ pub(crate) mod tests {
     use super::*;
     use aura_chain_sdk::secrets::STATE_KEY_SECRET;
 
+    /// Odmowy pakietu i strażnika to zbiór z kontraktu dostawy w SDK, a największy pakiet ten sam.
+    #[test]
+    fn the_refusals_and_the_largest_package_are_those_of_the_contract_of_a_delivery() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../aura-chain-sdk/testdata/cell/delivery.json"
+        );
+        let contract: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(contract["most_package_bytes"], MAX_PACKAGE);
+        let mut ours: Vec<&str> = Package::ALL.iter().map(|why| why.name()).collect();
+        ours.extend(crate::link::RefusalCode::ALL.iter().map(|code| code.name()));
+        ours.sort_unstable();
+        let mut theirs: Vec<&str> = contract["refusals"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        theirs.sort_unstable();
+        assert_eq!(ours, theirs);
+    }
+
     /// Atrapa klucza: pakiet to `klucz publiczny ‖ klucz stanu ‖ u64 czas ‖ u64 wysokość`,
     /// otwiera się tylko dla swojego klucza i odbiorcy z usługą `mania/echo`.
     #[derive(Debug)]
@@ -329,12 +417,12 @@ pub(crate) mod tests {
         fn open(&self, package: &[u8], recipient: &Recipient) -> Result<Opened, OpenRefusal> {
             let package: &[u8; 80] = package
                 .try_into()
-                .map_err(|_| OpenRefusal::Kept("format"))?;
+                .map_err(|_| OpenRefusal::Kept(Package::Format))?;
             if package[..32] != self.0 {
-                return Err(OpenRefusal::Kept("decrypt"));
+                return Err(OpenRefusal::Kept(Package::Decrypt));
             }
             if recipient.service.as_str() != "mania/echo" {
-                return Err(OpenRefusal::Kept("recipient"));
+                return Err(OpenRefusal::Kept(Package::RecipientGuard));
             }
             let mut key = Box::new(Zeroizing::new([0; 32]));
             key.copy_from_slice(&package[32..64]);
@@ -424,14 +512,14 @@ pub(crate) mod tests {
         );
         assert!(matches!(
             offers.open(1, &sealed, &recipient(), late),
-            Err(OpenRefusal::Kept("decrypt"))
+            Err(OpenRefusal::Kept(Package::Decrypt))
         ));
 
         // Drugi kończy się po swoim czasie.
         let sealed = package(second, [0x5e; 32], 7, 9);
         assert!(matches!(
             offers.open(1, &sealed, &recipient(), late + OFFER_LIFETIME),
-            Err(OpenRefusal::Kept("no_offer"))
+            Err(OpenRefusal::Kept(Package::NoOffer))
         ));
     }
 
@@ -445,20 +533,20 @@ pub(crate) mod tests {
         let sealed = package(first, [0x5e; 32], 7, 9);
         assert!(matches!(
             offers.open(2, &sealed, &recipient(), now),
-            Err(OpenRefusal::Kept("no_offer"))
+            Err(OpenRefusal::Kept(Package::NoOffer))
         ));
         let (second, _) = offers.for_quote(2, now).unwrap();
         assert_ne!(second, first);
         assert!(matches!(
             offers.open(2, &sealed, &recipient(), now),
-            Err(OpenRefusal::Kept("decrypt"))
+            Err(OpenRefusal::Kept(Package::Decrypt))
         ));
 
         offers.forget_except(None);
         let sealed = package(second, [0x5e; 32], 7, 9);
         assert!(matches!(
             offers.open(2, &sealed, &recipient(), now),
-            Err(OpenRefusal::Kept("no_offer"))
+            Err(OpenRefusal::Kept(Package::NoOffer))
         ));
     }
 
@@ -476,7 +564,7 @@ pub(crate) mod tests {
         let sealed = package(newer, [0x5e; 32], 7, 9);
         assert!(matches!(
             offers.open(1, &sealed, &recipient(), now),
-            Err(OpenRefusal::Kept("no_offer"))
+            Err(OpenRefusal::Kept(Package::NoOffer))
         ));
         offers.forget_except(Some(2));
         assert!(offers.open(2, &sealed, &recipient(), now).is_ok());
@@ -495,7 +583,7 @@ pub(crate) mod tests {
                 [1; 32]
             }
             fn open(&self, _: &[u8], _: &Recipient) -> Result<Opened, OpenRefusal> {
-                Err(OpenRefusal::Kept("decrypt"))
+                Err(OpenRefusal::Kept(Package::Decrypt))
             }
         }
         #[derive(Debug)]
@@ -528,7 +616,7 @@ pub(crate) mod tests {
         };
         assert!(matches!(
             offers.open(1, &sealed, &other, now),
-            Err(OpenRefusal::Kept("recipient"))
+            Err(OpenRefusal::Kept(Package::RecipientGuard))
         ));
         assert!(offers.open(1, &sealed, &recipient(), now).is_ok());
         let shown = format!(
@@ -631,7 +719,7 @@ pub(crate) mod tests {
             offers
                 .open(1, &package, &cell_recipient(), now)
                 .unwrap_err(),
-            OpenRefusal::Kept("no_offer")
+            OpenRefusal::Kept(Package::NoOffer)
         );
     }
 
@@ -646,18 +734,27 @@ pub(crate) mod tests {
         let other = sealed(public, &Service::parse("mania/other").unwrap(), state_key);
         assert_eq!(
             offers.open(1, &other, &cell_recipient(), now).unwrap_err(),
-            OpenRefusal::Kept("recipient")
+            OpenRefusal::Kept(Package::RecipientGuard)
+        );
+        // Pakiet do innego klucza oferty (inny przebieg, stara oferta) to inna odmowa niż pakiet
+        // dla innej usługi: nadawca ponawia go z nowym raportem.
+        let elsewhere = sealed([0x77; 32], &echo(), state_key);
+        assert_eq!(
+            offers
+                .open(1, &elsewhere, &cell_recipient(), now)
+                .unwrap_err(),
+            OpenRefusal::Kept(Package::RecipientKey)
         );
         let package = sealed(public, &echo(), state_key);
         assert_eq!(
             offers.open(1, &package, &recipient(), now).unwrap_err(),
-            OpenRefusal::Kept("sender")
+            OpenRefusal::Kept(Package::Sender)
         );
         assert_eq!(
             offers
                 .open(1, &[0; 16], &cell_recipient(), now)
                 .unwrap_err(),
-            OpenRefusal::Kept("format")
+            OpenRefusal::Kept(Package::Format)
         );
         assert!(offers.open(1, &package, &cell_recipient(), now).is_ok());
     }
@@ -674,14 +771,14 @@ pub(crate) mod tests {
             offers
                 .open(1, &package, &cell_recipient(), now)
                 .unwrap_err(),
-            OpenRefusal::Spent("not_a_state_key")
+            OpenRefusal::Spent(Package::NotAStateKey)
         );
         let state_key = sealed(public, &echo(), &[(STATE_KEY_SECRET, &[0x5e; 32])]);
         assert_eq!(
             offers
                 .open(1, &state_key, &cell_recipient(), now)
                 .unwrap_err(),
-            OpenRefusal::Kept("no_offer")
+            OpenRefusal::Kept(Package::NoOffer)
         );
         let (next, _) = offers.for_quote(1, now).unwrap();
         assert_ne!(next, public);
