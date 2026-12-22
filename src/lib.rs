@@ -17,6 +17,7 @@
 //! - [`serve_link`]: łącze z `serve` po stronie strażnika (tylko Linux);
 //! - [`inbox`]: skrzynka sekretów `serve`, łącze i klucze ofert razem (tylko Linux);
 //! - [`secrets`]: klucz HPKE oferty i otwarcie pakietu w `serve`;
+//! - [`token`]: katalog pliku tokenu strażnika w wolumenie tokenu, który zakłada nadzorca;
 //! - [`config`]: ustawienia `AURA_CELL_*` od operatora.
 
 pub mod binding;
@@ -39,6 +40,7 @@ pub mod server;
 pub mod source;
 #[cfg(target_os = "linux")]
 pub mod supervisor;
+pub mod token;
 
 /// Port komórki w podzie; ta sama stała co `CellPort` w SDK Go, którą operator wystawia
 /// i sprawdza.

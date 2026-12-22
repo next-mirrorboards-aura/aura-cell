@@ -94,12 +94,14 @@ mod cell {
         let variables: Vec<_> = std::env::vars_os().collect();
         let mut guard_environment = config::guard_environment(variables.clone())?;
         // Konfigurację strażnika czyta strażnik, z adresem nasłuchu, który podaje mu nadzorca.
-        aura_guard::config::Config::read(&Variables::from_os_pairs(
+        let guard_config = aura_guard::config::Config::read(&Variables::from_os_pairs(
             guard_environment
                 .iter()
                 .cloned()
                 .chain([config::guard_listen(guard_port)]),
         ))?;
+        // Katalog pliku tokenu w wolumenie tokenu zakłada nadzorca, zanim strażnik wstanie.
+        aura_cell::token::prepare(&guard_config.token_file)?;
         let program = std::env::current_exe()?;
 
         let socket = server::bind(port)?;
