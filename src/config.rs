@@ -336,8 +336,8 @@ mod tests {
             ("AURA_CELL_PORT", "0"),
             ("AURA_CELL_GUARD_PORT", "0"),
             ("AURA_CELL_PROBE_PORT", "0"),
-            ("AURA_GUARD_STATE_KEY", "secret"),
-            ("AURA_GUARD_SERVICE", "{}"),
+            ("AURA_GUARD_WORKLOAD_DIGEST", "5e"),
+            ("AURA_GUARD_UPSTREAM", "{}"),
             ("KOREA_SERVER_LOG", "info"),
             ("KOREA_CALLER_GUARD_TOKEN_FILE", "/run/token"),
             ("KOREA_OTHER", "x"),
@@ -364,8 +364,8 @@ mod tests {
             pairs(&[
                 ("AURA_CELL_LEASE", "lease"),
                 ("AURA_CELL_MANIFEST_SERVICE", "echo"),
-                ("AURA_GUARD_STATE_KEY", "secret"),
-                ("AURA_GUARD_SERVICE", "{}"),
+                ("AURA_GUARD_WORKLOAD_DIGEST", "5e"),
+                ("AURA_GUARD_UPSTREAM", "{}"),
                 ("KOREA_SERVER_LOG", "info"),
                 ("KOREA_CALLER_GUARD_TOKEN_FILE", "/run/token"),
             ])

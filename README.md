@@ -180,9 +180,11 @@ potem je zabija i kończy się. Jako PID 1 zbiera każde dziecko, które się sk
 Dziecko dostaje środowisko jawną listą, nic poza nią nie dziedziczy:
 - `serve`: każda zmienna `AURA_CELL_*` poza portami i `AURA_CELL_PORT` z portem związanym;
 - strażnik: każda zmienna z przedrostkiem `AURA_GUARD_`, `KOREA_SERVER_` albo `KOREA_CALLER_`,
-  `AURA_CELL_LEASE`, `AURA_CELL_MANIFEST_SERVICE` i `KOREA_SERVER_LISTEN=[::]:<port strażnika>`.
-  Ten adres ustawia tylko komórka (operator, który go poda, kończy start błędem), więc wchodzi do
-  skrótu konfiguracji strażnika liczonego przez nadawcę.
+  `AURA_CELL_LEASE`, `AURA_CELL_MANIFEST_SERVICE` i `KOREA_SERVER_LISTEN=[::]:<port strażnika>`
+  (adres programu za strażnikiem to `AURA_GUARD_UPSTREAM`, a skrót programu
+  `AURA_GUARD_WORKLOAD_DIGEST`, oba z koperty). Ten adres ustawia tylko
+  komórka (operator, który go poda, kończy start błędem), więc wchodzi do skrótu konfiguracji
+  strażnika liczonego przez nadawcę.
 
 Pierwszy krok każdego dziecka to `PR_SET_DUMPABLE` 0 (bez zrzutów pamięci, `ptrace` i odczytu
 `/proc/<pid>/environ` przez inne procesy tego użytkownika) i `oom_score_adj` 1000, więc przy braku
