@@ -62,8 +62,16 @@ mod cell {
             }
         };
 
+        // Sondę czyta kubelet: jej wynik to samo zdanie, bez znacznika czasu dziennika, a w zdarzeniu
+        // poda stoi całe (powód gotowości, aura_cell::ready::NotReady).
+        let probe =
+            matches!(arguments.as_slice(), [command] if command == "started" || command == "ready");
         match outcome {
             Ok(()) => ExitCode::SUCCESS,
+            Err(error) if probe => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
             Err(error) => {
                 tracing::error!(%error, "aura-cell");
                 ExitCode::FAILURE

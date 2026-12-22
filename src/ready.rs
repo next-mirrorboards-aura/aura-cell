@@ -36,6 +36,39 @@ pub const HEALTHZ_TIMEOUT: Duration = Duration::from_millis(400);
 /// Stan gniazda nasłuchującego w `net/tcp`.
 const LISTEN: &str = "0A";
 
+/// Dlaczego komórka nie przyjmuje ruchu: treść odpowiedzi `503` na [`READYZ`] i wynik sondy
+/// gotowości. Zamknięty zbiór pełnych zdań, bez danych najmu i ścieżek: sondę i jej wynik widzi
+/// klaster. Pętla awarii strażnika daje [`NotReady::NoGuard`] albo [`NotReady::NoState`], a nie
+/// [`NotReady::NoStateKey`], który mówi tylko strażnik żywy i czekający na nadawcę.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum NotReady {
+    #[error("no guard")]
+    NoGuard,
+    #[error("the guard has not told its state")]
+    NoState,
+    #[error("the guard is of another lease")]
+    OtherLease,
+    #[error("the guard holds no state key")]
+    NoStateKey,
+}
+
+impl NotReady {
+    /// Każdy powód.
+    pub const ALL: [NotReady; 4] = [
+        NotReady::NoGuard,
+        NotReady::NoState,
+        NotReady::OtherLease,
+        NotReady::NoStateKey,
+    ];
+
+    /// Powód z jego zdania; inne zdanie to `None`.
+    pub fn parse(text: &str) -> Option<NotReady> {
+        NotReady::ALL
+            .into_iter()
+            .find(|reason| reason.to_string() == text)
+    }
+}
+
 /// Odpowiedź sondy, gdy komórka nie jest gotowa.
 #[derive(Debug, Error)]
 pub enum ReadyError {
@@ -55,8 +88,8 @@ pub enum ReadyError {
     NoChild { role: &'static str, supervisor: u32 },
     #[error("serve does not answer: {0}")]
     Silent(String),
-    #[error("the guard holds no state key: {0}")]
-    NoStateKey(String),
+    #[error("the cell is not ready: {0}")]
+    NotReady(NotReady),
 }
 
 /// Ścieżka sondy startu: `serve` odpowiada.
@@ -66,13 +99,17 @@ pub const HEALTHZ: &str = "/healthz";
 pub const READYZ: &str = "/readyz";
 
 /// Sprawdza gotowość komórki: [`started`] i odpowiedź `200` na [`READYZ`] (strażnik ma klucz
-/// stanu); inna odpowiedź to [`ReadyError::NoStateKey`].
+/// stanu); `503` z powodem to [`ReadyError::NotReady`], inna odpowiedź [`ReadyError::Silent`].
 pub fn ready(proc: &Path, port: u16, guard_port: u16, supervisor: u32) -> Result<(), ReadyError> {
     started(proc, port, guard_port, supervisor)?;
-    answers(port, READYZ, HEALTHZ_TIMEOUT).map_err(|error| match error {
-        ReadyError::Silent(answer) => ReadyError::NoStateKey(answer),
-        other => other,
-    })
+    let (status, body) = exchange(port, READYZ, HEALTHZ_TIMEOUT)?;
+    if status.starts_with("HTTP/1.1 200 ") {
+        return Ok(());
+    }
+    match NotReady::parse(&body) {
+        Some(reason) if status.starts_with("HTTP/1.1 503 ") => Err(ReadyError::NotReady(reason)),
+        _ => Err(ReadyError::Silent(format!("answered {status:?}"))),
+    }
 }
 
 /// Sprawdza start komórki: port komórki `port` i port strażnika `guard_port` tylko w procesach
@@ -191,6 +228,20 @@ fn is_pid(name: &str) -> bool {
 /// wierszem. Klucza serwera nie przypina: sprawdza tylko podpis uzgodnienia; to, że port trzyma
 /// komórka, mówi [`ours`].
 pub fn answers(port: u16, path: &str, timeout: Duration) -> Result<(), ReadyError> {
+    let (status, _) = exchange(port, path, timeout)?;
+    if status.starts_with("HTTP/1.1 200 ") {
+        return Ok(());
+    }
+
+    Err(ReadyError::Silent(format!("answered {status:?}")))
+}
+
+/// Najdłuższa odpowiedź, którą czyta sonda: wiersz statusu, nagłówki i zdanie powodu.
+const MOST_ANSWER: usize = 1024;
+
+/// `GET path` na `port` pętli zwrotnej po TLS ([`answers`]): wiersz statusu i treść odpowiedzi
+/// (do [`MOST_ANSWER`] bajtów całości; `serve` zamyka połączenie po odpowiedzi).
+fn exchange(port: u16, path: &str, timeout: Duration) -> Result<(String, String), ReadyError> {
     let silent = |error: &dyn std::fmt::Display| ReadyError::Silent(error.to_string());
 
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -222,26 +273,29 @@ pub fn answers(port: u16, path: &str, timeout: Duration) -> Result<(), ReadyErro
 
     let mut answer = Vec::new();
     let mut chunk = [0u8; 256];
-    while !answer.windows(2).any(|pair| pair == b"\r\n") && answer.len() < 1024 {
+    while answer.len() < MOST_ANSWER {
         match tls.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => answer.extend_from_slice(&chunk[..read]),
+            // Status już jest: koniec połączenia bez close_notify nie odbiera odpowiedzi.
+            Err(_) if answer.windows(2).any(|pair| pair == b"\r\n") => break,
             Err(error) => return Err(silent(&error)),
         }
     }
 
-    if answer.starts_with(b"HTTP/1.1 200 ") {
-        return Ok(());
-    }
-
-    let line = answer
+    let status = answer
         .split(|byte| *byte == b'\r')
         .next()
         .unwrap_or_default();
-    Err(ReadyError::Silent(format!(
-        "answered {:?}",
-        String::from_utf8_lossy(line)
-    )))
+    let body = answer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|end| &answer[end + 4..])
+        .unwrap_or_default();
+    Ok((
+        String::from_utf8_lossy(status).into_owned(),
+        String::from_utf8_lossy(body).into_owned(),
+    ))
 }
 
 /// Każdy certyfikat, ale tylko z ważnym podpisem uzgodnienia.
@@ -352,6 +406,24 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
+
+    /// Każdy powód czyta się z powrotem ze swojego zdania, a nic innego nie jest powodem: sonda
+    /// porównuje całe zdanie.
+    #[test]
+    fn every_reason_reads_back_from_its_sentence_and_nothing_else_does() {
+        for reason in NotReady::ALL {
+            assert_eq!(NotReady::parse(&reason.to_string()), Some(reason));
+        }
+        for text in [
+            "",
+            "ok",
+            "the guard holds no state key\n",
+            "The guard holds no state key",
+            "no guard: the lease",
+        ] {
+            assert_eq!(NotReady::parse(text), None, "{text:?}");
+        }
+    }
 
     const HEADER: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
 

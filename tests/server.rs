@@ -721,13 +721,7 @@ async fn what_is_not_a_quote_is_refused_with_a_short_text() {
             403,
             "the secrets domain is not for the pod itself",
         ),
-        (
-            "GET",
-            "/readyz",
-            Vec::new(),
-            503,
-            "the guard holds no state key",
-        ),
+        ("GET", "/readyz", Vec::new(), 503, "no guard"),
         ("GET", "/", Vec::new(), 404, "not found"),
         ("GET", "/quote/", Vec::new(), 404, "not found"),
         ("GET", "/healthz", Vec::new(), 200, "ok"),
@@ -1347,6 +1341,8 @@ async fn a_package_for_the_guard_before_a_restart_is_refused() {
     assert_eq!((quote.status, quote.text().as_str()), (503, "no guard"));
     let answer = deliver(cell.address, &package(&old)).await;
     assert_eq!((answer.status, answer.text().as_str()), (503, "no guard"));
+    let readyz = call(cell.address, "GET", "/readyz", b"").await;
+    assert_eq!((readyz.status, readyz.text().as_str()), (503, "no guard"));
     let info = call(cell.address, "GET", "/info", b"").await.json();
     assert_eq!(info["guard"], Value::Null);
 
@@ -1551,6 +1547,11 @@ async fn a_guard_without_a_state_or_of_another_lease_takes_no_secrets() {
             "{path}"
         );
     }
+    let readyz = call(cell.address, "GET", "/readyz", b"").await;
+    assert_eq!(
+        (readyz.status, readyz.text().as_str()),
+        (503, "the guard has not told its state")
+    );
     let info = call(cell.address, "GET", "/info", b"").await.json();
     assert_eq!(info["guard"], json!({ "generation": 1, "stage": null }));
 
@@ -1564,7 +1565,11 @@ async fn a_guard_without_a_state_or_of_another_lease_takes_no_secrets() {
         (answer.status, answer.text().as_str()),
         (503, "the guard is of another lease")
     );
-    assert_eq!(call(cell.address, "GET", "/readyz", b"").await.status, 503);
+    let readyz = call(cell.address, "GET", "/readyz", b"").await;
+    assert_eq!(
+        (readyz.status, readyz.text().as_str()),
+        (503, "the guard is of another lease")
+    );
 
     cell.stop().await;
 }
@@ -2375,7 +2380,12 @@ mod supervised {
         .unwrap();
         started.unwrap();
         assert!(
-            matches!(&ready, Err(aura_cell::ready::ReadyError::NoStateKey(answer)) if answer.contains("503")),
+            matches!(
+                &ready,
+                Err(aura_cell::ready::ReadyError::NotReady(
+                    aura_cell::ready::NotReady::NoStateKey
+                ))
+            ),
             "{ready:?}"
         );
     }

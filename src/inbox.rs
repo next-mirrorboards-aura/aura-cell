@@ -7,6 +7,7 @@ use thiserror::Error;
 
 use crate::guard_link::GuardLink;
 use crate::link::{GuardStage, Ready};
+use crate::ready::NotReady;
 use crate::secrets::{Offers, Opener};
 use aura_chain_sdk::cell::lease::Lease;
 
@@ -20,12 +21,22 @@ pub struct Inbox {
 /// Dlaczego komórka nie przyjmuje teraz sekretów.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum Unavailable {
-    #[error("no guard")]
+    #[error("{}", NotReady::NoGuard)]
     NoGuard,
-    #[error("the guard has not told its state")]
+    #[error("{}", NotReady::NoState)]
     NoState,
-    #[error("the guard is of another lease")]
+    #[error("{}", NotReady::OtherLease)]
     OtherLease,
+}
+
+impl From<Unavailable> for NotReady {
+    fn from(why: Unavailable) -> NotReady {
+        match why {
+            Unavailable::NoGuard => NotReady::NoGuard,
+            Unavailable::NoState => NotReady::NoState,
+            Unavailable::OtherLease => NotReady::OtherLease,
+        }
+    }
 }
 
 impl Inbox {
@@ -69,9 +80,14 @@ impl Inbox {
     }
 
     /// Czy strażnik tej komórki ma klucz stanu (H1 przeglądu planu S4): każdy stan po
-    /// [`GuardStage::AwaitingSecrets`].
-    pub fn holds_a_key(&self, lease: &Lease) -> bool {
-        self.ready(lease)
-            .is_ok_and(|(_, ready)| ready.stage != GuardStage::AwaitingSecrets)
+    /// [`GuardStage::AwaitingSecrets`]; bez niego powód.
+    pub fn readiness(&self, lease: &Lease) -> Result<(), NotReady> {
+        match self.ready(lease) {
+            Ok((_, ready)) if ready.stage == GuardStage::AwaitingSecrets => {
+                Err(NotReady::NoStateKey)
+            }
+            Ok(_) => Ok(()),
+            Err(why) => Err(why.into()),
+        }
     }
 }

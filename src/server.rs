@@ -65,6 +65,7 @@ use crate::guard_link::LinkFailure;
 use crate::inbox::{Inbox, Unavailable};
 use crate::link::{Deliver, FrameId, Outcome, RefusalCode};
 use crate::rate::{Bucket, REPORT_BURST, REPORTS_PER_SECOND};
+use crate::ready::NotReady;
 use crate::report::Reporter;
 use crate::secrets::{MAX_PACKAGE, Recipient};
 use crate::source::{PodAddresses, Rates, Shares, Source};
@@ -408,15 +409,17 @@ fn too_many(message: &'static str) -> Response<Full<Bytes>> {
     response
 }
 
-/// 503, gdy komórka teraz nie przyjmuje sekretów.
+/// 503, gdy komórka teraz nie przyjmuje sekretów: zdanie powodu z jednego zbioru ([`NotReady`]).
 fn unavailable(why: Unavailable) -> Response<Full<Bytes>> {
-    text(
+    not_ready(why.into())
+}
+
+/// 503 z całym zdaniem powodu.
+fn not_ready(why: NotReady) -> Response<Full<Bytes>> {
+    respond(
         StatusCode::SERVICE_UNAVAILABLE,
-        match why {
-            Unavailable::NoGuard => "no guard",
-            Unavailable::NoState => "the guard has not told its state",
-            Unavailable::OtherLease => "the guard is of another lease",
-        },
+        "text/plain; charset=utf-8",
+        Bytes::from(why.to_string()),
     )
 }
 
@@ -630,15 +633,12 @@ fn info(cell: &Cell) -> Response<Full<Bytes>> {
     })
 }
 
-/// Gotowość: strażnik tego najmu ma klucz stanu (H1 przeglądu planu S4).
+/// Gotowość: strażnik tego najmu ma klucz stanu (H1 przeglądu planu S4); bez niego 503 z powodem
+/// ([`NotReady`]), który czyta sonda gotowości.
 fn readyz(cell: &Cell) -> Response<Full<Bytes>> {
-    if cell.inbox.holds_a_key(&cell.lease) {
-        text(StatusCode::OK, "ok")
-    } else {
-        text(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the guard holds no state key",
-        )
+    match cell.inbox.readiness(&cell.lease) {
+        Ok(()) => text(StatusCode::OK, "ok"),
+        Err(why) => not_ready(why),
     }
 }
 
