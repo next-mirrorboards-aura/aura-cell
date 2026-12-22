@@ -368,4 +368,22 @@ mod tests {
             }
         }
     }
+
+    /// Zmienne, które komórka sama daje strażnikowi, to sekcja `cell` pliku zmiennych strażnika
+    /// SDK aury, z którego czytają je operator, provider, strażnik i `x`: adres na
+    /// [`crate::GUARD_PORT`], na którym brama wejścia szuka strażnika.
+    #[test]
+    fn the_cell_gives_the_guard_the_variables_of_the_sdk() {
+        let file: serde_json::Value = serde_json::from_str(include_str!(
+            "../../aura-chain-sdk/testdata/cell/guard-environment.json"
+        ))
+        .unwrap();
+        let (name, value) = guard_listen(crate::GUARD_PORT);
+        let mut ours = serde_json::Map::new();
+        ours.insert(
+            name.into_string().unwrap(),
+            value.into_string().unwrap().into(),
+        );
+        assert_eq!(file["cell"], serde_json::Value::Object(ours));
+    }
 }
