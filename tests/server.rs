@@ -1749,15 +1749,15 @@ mod supervised {
 
         /// Nadzorca na portach od systemu z wątkiem, który czyta jego stderr do dziennika i podaje
         /// porty z wiersza `holding the ports`. Strażnik ma pełną konfigurację z katalogami
-        /// tego nadzorcy; `environment` ją uzupełnia albo nadpisuje.
+        /// tego nadzorcy; `environment` ją uzupełnia albo nadpisuje, także porty.
         fn spawn(environment: &[(&str, &str)]) -> Spawned {
             let guard = GuardDirectories::new();
             let mut process = std::process::Command::new(env!("CARGO_BIN_EXE_aura-cell"))
                 .env_clear()
                 .envs(guard.variables())
-                .envs(environment.iter().copied())
                 .env("AURA_CELL_PORT", "0")
                 .env("AURA_CELL_GUARD_PORT", "0")
+                .envs(environment.iter().copied())
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped())
@@ -2111,6 +2111,83 @@ mod supervised {
                 "{what}: it held the ports or did not end\n{log}"
             );
             assert!(!status.success(), "{what}: {status:?}\n{log}");
+            assert!(
+                !log.contains("child started"),
+                "{what}: a child started\n{log}"
+            );
+        }
+    }
+
+    /// Nadzorca, któremu ktoś w podzie zajął port komórki albo strażnika, kończy się błędem, który
+    /// to mówi, bez wiersza `holding the ports` i bez dziecka: port, który trzyma aura-cell, jest
+    /// jej przez całe życie procesu, więc dostawca, który pyta o raport tylko komórkę po sondzie
+    /// startu na tym porcie, nie trafi w cudzy serwer.
+    #[test]
+    fn a_supervisor_whose_port_the_tenant_took_ends() {
+        // Najemca na `[::]` tylko IPv6 i na `0.0.0.0`: komórka słucha w obu rodzinach naraz.
+        for (variable, v6) in [
+            ("AURA_CELL_PORT", true),
+            ("AURA_CELL_PORT", false),
+            ("AURA_CELL_GUARD_PORT", true),
+            ("AURA_CELL_GUARD_PORT", false),
+        ] {
+            let (domain, address) = if v6 {
+                (
+                    socket2::Domain::IPV6,
+                    std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
+                )
+            } else {
+                (
+                    socket2::Domain::IPV4,
+                    std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)),
+                )
+            };
+            let tenant = socket2::Socket::new(domain, socket2::Type::STREAM, None).unwrap();
+            if v6 {
+                tenant.set_only_v6(true).unwrap();
+            }
+            tenant.set_reuse_address(true).unwrap();
+            tenant.bind(&address.into()).unwrap();
+            tenant.listen(8).unwrap();
+            let port = tenant
+                .local_addr()
+                .unwrap()
+                .as_socket()
+                .unwrap()
+                .port()
+                .to_string();
+            let what = format!("{variable} (IPv6 {v6})");
+
+            let lease = lease().to_string();
+            let Spawned {
+                mut process,
+                log,
+                holding,
+                reader,
+                ..
+            } = Supervised::spawn(&[
+                ("AURA_CELL_DEV", "1"),
+                ("AURA_CELL_LEASE", &lease),
+                (variable, &port),
+            ]);
+            let held = holding.recv_timeout(HUNG);
+            if held != Err(std::sync::mpsc::RecvTimeoutError::Disconnected) {
+                stop(&mut process);
+            }
+            let status = process.wait().unwrap();
+            reader.join().unwrap();
+            let log = log.lock().unwrap().clone();
+            assert_eq!(
+                held,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+                "{what}: it held the ports or did not end\n{log}"
+            );
+            assert!(!status.success(), "{what}: {status:?}\n{log}");
+            assert!(
+                log.to_lowercase().contains("address already in use")
+                    || log.to_lowercase().contains("addrinuse"),
+                "{what}: no word of the port in use\n{log}"
+            );
             assert!(
                 !log.contains("child started"),
                 "{what}: a child started\n{log}"
