@@ -270,11 +270,18 @@ korzenia i mirror.lock), klonuje je `clone.sh`, pobiera `vendor/` z sieci i budu
 użytkownik. Obie muszą dać ten sam digest i cały układ OCI. Dopóki repozytoria są prywatne, klony
 są lokalne.
 
-Commit źródła zmienia digest obrazu, więc zmiana idzie w kolejności: źródła, od których zależy
-SDK (korea, SDK łańcucha), potem SDK aury, potem strażnik, potem aura-cell z `heavy cell-sources
---write`, który bierze commity z czystych checkoutów źródeł, a na końcu mirror.lock z migawką
-wszystkich. Commity źródeł muszą być na origin, zanim commit komórki trafi na origin, bo
-`clone.sh` klonuje z adresów.
+Commit źródła zmienia digest obrazu, więc `image/sources` trzeba pisać na nowo przy każdej
+migawce, która podbija źródło; krok `cell-sources` heavy jest czerwony w każdej migawce, w której
+pliki się rozjeżdżają, a `heavy test` odmawia już przed wysłaniem migawki i podaje gotowe
+polecenie. Kolejność:
+
+1. Commity źródeł w kolejności zależności: korea i SDK łańcucha, SDK aury, strażnik, każdy po
+   rebase na origin.
+2. Na końcu, po rebase, osobny commit aura-cell z samymi `image/sources` i `image/workspace/`,
+   napisanymi przez `heavy cell-sources --write <workspace>` z czystych checkoutów źródeł. Rebase
+   zmienia commity źródeł, więc ten commit powstaje dopiero po nim i jako ostatni w migawce.
+3. Push: najpierw źródła, potem aura-cell, na końcu korzeń z mirror.lock migawki. `clone.sh`
+   klonuje z adresów, więc commit źródła musi być na origin przed commitem komórki.
 
 Atestowany jest tylko obraz amd64. Obraz arm64 to localnet na Macu, którego heavy nie porównuje.
 axmx buduje obraz localnetu tym samym przepisem.
