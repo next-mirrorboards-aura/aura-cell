@@ -201,11 +201,12 @@ impl GuardDirectories {
         }
     }
 
-    /// Pełna konfiguracja strażnika: węzły, których strażnik bez klucza stanu nie pyta,
-    /// usługa [`SERVICE`] i nadawca [`SENDER`].
+    /// Pełna konfiguracja strażnika poza najmem: węzły, których strażnik bez klucza stanu nie pyta,
+    /// usługa [`SERVICE`], nadawca [`SENDER`] i usługa manifestu, którą podaje provider.
     fn variables(&self) -> Vec<(String, String)> {
         let path = |path: &Path| path.to_str().unwrap().to_owned();
         [
+            ("AURA_CELL_MANIFEST_SERVICE", "echo".to_owned()),
             ("AURA_GUARD_AURA", "127.0.0.1:9".to_owned()),
             ("AURA_GUARD_AURA_RPC", "127.0.0.1:9".to_owned()),
             ("AURA_GUARD_CHECKPOINT_HEIGHT", "3".to_owned()),
