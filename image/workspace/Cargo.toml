@@ -1,0 +1,99 @@
+# Kopia korzenia Cargo workspace'u dla obrazu aura-cell (FW-278), zawężona do repozytoriów
+# z image/sources. Pisze ją `heavy cell-sources --write`, a heavy sprawdza ją z korzeniem.
+# Nie edytować ręcznie.
+
+[workspace]
+resolver = "3"
+members = [
+    "core/aura/aura-chain/aura-chain-sdk/aura-chain-sdk",
+    "core/aura/aura-chain/aura-chain-sdk/aura-chain-testing",
+    "core/aura/aura-chain/aura-chain-sdk/aura-policy",
+    "core/aura/aura-chain/aura-chain-sdk/aura-policy-cedar-diff",
+    "core/aura/aura-chain/aura-chain-sdk/aura-seal",
+    "core/aura/aura-chain/aura-guard",
+    "core-libraries/korea/korea/korea",
+    "core-libraries/korea/korea/korea-build",
+    "core-libraries/korea/korea/korea-macros",
+    "core/mirrorboards/mirrorboards-chain/mirrorboards-chain-sdk/mirrorboards-chain-sdk",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.99.1"
+publish = false
+
+[workspace.dependencies]
+aura-chain-sdk = { path = "core/aura/aura-chain/aura-chain-sdk/aura-chain-sdk" }
+aura-chain-testing = { path = "core/aura/aura-chain/aura-chain-sdk/aura-chain-testing" }
+aura-policy = { path = "core/aura/aura-chain/aura-chain-sdk/aura-policy" }
+korea = { path = "core-libraries/korea/korea/korea" }
+korea-build = { path = "core-libraries/korea/korea/korea-build" }
+korea-macros = { path = "core-libraries/korea/korea/korea-macros" }
+mirrorboards-chain-sdk = { path = "core/mirrorboards/mirrorboards-chain/mirrorboards-chain-sdk/mirrorboards-chain-sdk" }
+xboards-echo-api = { path = "core/mirrorboards-xboards/xboards-echo/xboards-echo-api" }
+xboards-echo-server = { path = "core/mirrorboards-xboards/xboards-echo/xboards-echo-server" }
+buffa = "0.9.2"
+buffa-build = "0.9.2"
+buffa-descriptor = "0.9.2"
+buffa-types = "0.9.2"
+connectrpc = { version = "0.10.0", default-features = false, features = ["json"] }
+connectrpc-build = "0.10.0"
+connectrpc-health = { version = "0.10.0", default-features = false }
+axum = { version = "0.8", default-features = false }
+bytes = "1"
+futures = "0.3"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false }
+hyper-util = { version = "0.1", default-features = false }
+tokio = "1"
+tokio-util = "0.7"
+tower-service = "0.3"
+js-sys = "0.3"
+send_wrapper = { version = "0.6", features = ["futures"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+wasm-streams = "0.7"
+web-sys = "0.3"
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+bech32 = { version = "0.11", default-features = false, features = ["alloc"] }
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "sha256"] }
+ripemd = { version = "0.1", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+ics23 = { version = "0.12", default-features = false, features = ["std", "host-functions"] }
+prost = { version = "0.13", default-features = false }
+tendermint = { version = "0.41", default-features = false }
+tendermint-light-client-verifier = { version = "0.41", default-features = false, features = ["rust-crypto"] }
+tendermint-proto = { version = "0.41", default-features = false }
+tendermint-testgen = "0.41"
+ed25519-consensus = { version = "2", default-features = false }
+ciborium = "0.2.2"
+hmac = "0.12"
+subtle = "2.6"
+zeroize = "1.8"
+clap = { version = "4", features = ["derive"] }
+getrandom = "0.4"
+hpke = { version = "=0.13.0", default-features = false, features = ["alloc", "x25519"] }
+x25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
+curve25519-dalek = { version = "4", default-features = false }
+rand_chacha = { version = "0.9", default-features = false }
+rustix = { version = "1.1", features = ["fs", "process"] }
+cedar-policy = { version = "=4.16.0", default-features = false }
+hex = "0.4"
+tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

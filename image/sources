@@ -1,0 +1,8 @@
+# Źródła obrazu aura-cell (FW-278): komórka i repozytoria workspace'u, z których się buduje,
+# każde w pełnym commicie. Pisze je `heavy cell-sources --write`, a heavy sprawdza je z mirror.lock;
+# image/clone.sh klonuje według nich. Nie edytować ręcznie.
+cell core/aura/aura-chain/aura-cell
+source core-libraries/korea/korea https://github.com/next-mirrorboards-korea/korea.git edce3541c05c0568d3be3a23fa4db4f140963160
+source core/aura/aura-chain/aura-chain-sdk https://github.com/next-mirrorboards-aura/aura-chain-sdk.git b38bfe724e60cf4c3c0c26073c89a7f933504f25
+source core/aura/aura-chain/aura-guard https://github.com/next-mirrorboards-aura/aura-guard.git 95ee1b5cc42f9d2e17a31fef4131897b23aef781
+source core/mirrorboards/mirrorboards-chain/mirrorboards-chain-sdk https://github.com/next-mirrorboards-mirrorboards/mirrorboards-chain-sdk.git 757ee7154677f4767852f406417c6cd2f07535a3

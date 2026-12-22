@@ -223,31 +223,59 @@ za brakiem endpointów. To, czy usługa obsługuje, mówi stan strażnika w `/in
 
 ## Obraz
 
-Obraz aura-cell każdy buduje sam z tego repozytorium do tego samego skrótu (FW-278). Repozytorium
-ma więc własny korzeń Cargo i własny `Cargo.lock`, poza workspace'em, w którym powstaje. Wersje
-zależności wspólnych z tamtym workspace'em są te same, a pilnuje tego krok `cargo-locks` heavy.
-Na tym komputerze potrzeba tylko `docker`, `sh` i `tar`:
+Obraz aura-cell każdy buduje sam do tego samego skrótu (FW-278): z tego repozytorium i czterech
+publicznych repozytoriów workspace'u, po których komórka sięga zależnościami ścieżkowymi (korea,
+SDK aury, SDK łańcucha, strażnik; AF-Q278, droga b'). `image/sources` wymienia je z adresem
+i pełnym commitem, każde pod jego ścieżką w workspace'ie, a `image/workspace/Cargo.toml` to kopia
+korzenia Cargo workspace'u zawężona do nich (członkowie i zależności workspace'u, po które
+sięgają). Oba pliki pisze `heavy cell-sources --write` z mirror.lock, korzenia Cargo i metadanych
+Cargo, a krok `cell-sources` heavy sprawdza je w każdej migawce. Ręcznie się ich nie zmienia.
+Komórka ma własny korzeń Cargo i własny `Cargo.lock`. Wersje zależności wspólnych
+z workspace'em są te same, a pilnuje tego krok `cargo-locks` heavy. Na tym komputerze potrzeba
+tylko `docker`, `sh`, `tar` i `git`:
 
 ```sh
-image/fetch.sh vendor                  # źródła zależności z Cargo.lock (z siecią)
-image/build.sh vendor out              # obraz linux/amd64 w układzie OCI out/, wypisuje digest
+image/clone.sh sources                 # źródła z image/sources, każde w swoim commicie
+image/fetch.sh sources vendor          # źródła zależności z crates.io z Cargo.lock (z siecią)
+image/build.sh sources vendor out      # obraz linux/amd64 w układzie OCI out/, wypisuje digest
 ```
+
+`clone.sh` kończy się błędem, gdy klon źródła ma inny commit niż `image/sources`. Z drugim
+argumentem bierze źródła z lokalnych klonów zamiast z adresów; to jedyna różnica. Konfiguracja
+git komputera nie zmienia checkoutu: końce linii, atrybuty spoza repozytorium i dowiązania są
+stałe. `fetch.sh` i `build.sh` najpierw sprawdzają źródła (`image/check.sh`): źródło, które jest
+checkoutem git, musi stać na commicie z `image/sources`, bez zmian i bez plików nieśledzonych.
+Katalogiem źródeł może więc być też workspace z czystymi checkoutami w tych commitach albo jego
+migawka z `mctl export` (bez `.git`, tak budują heavy i axmx), której commity heavy sprawdza
+z mirror.lock. Drzewo budowy składa w kontenerze `image/tree.sh`: źródła pod ich ścieżkami,
+komórka pod swoją i kopia korzenia w korzeniu, bez reszty workspace'u. Crate, który sięga po
+ścieżkę spoza `image/sources`, nie znajdzie jej, więc budowa kończy się błędem.
 
 `fetch.sh` z ustawionym `CARGO_HOME` bierze crate'y z jego rejestru bez sieci. Idzie w wariancie
 obrazu budowania dla platformy tego komputera, bo źródła od niej nie zależą. `build.sh` buduje
-`linux/amd64` (maszyny TEE) albo, z trzecim argumentem `arm64`, `linux/arm64` (localnet na Macu).
+`linux/amd64` (maszyny TEE) albo, z czwartym argumentem `arm64`, `linux/arm64` (localnet na Macu).
 Całość idzie w obrazie budowania przypiętym digestem w `image/builder`. Budowa ma `--network
-none`, a repozytorium i `vendor/` są w kontenerze tylko do odczytu. Wynik wraca jako tar na
-standardowe wyjście, więc wszystko poza `docker` dzieje się w przypiętym obrazie
+none`, a repozytorium, `sources/` i `vendor/` są w kontenerze tylko do odczytu. Wynik wraca jako
+tar na standardowe wyjście, więc wszystko poza `docker` dzieje się w przypiętym obrazie
 (`image/inside.sh`). Binarka jest statyczna (static-pie, glibc), więc obraz to jedna warstwa
 `usr/local/bin/aura-cell` bez bazy i bez kompresji, z `ENTRYPOINT` na binarkę. Od bajtów obrazu
-nie zależy nic poza commitem i architekturą: ścieżki (`/src`, `/vendor`, `/tmp`), czasy (0),
-właściciel (0:0), prawa, kolejność wpisów i JSON są stałe. Nie zależy od nich też użytkownik
-kontenera (`AURA_CELL_BUILD_USER`) ani to, czy `vendor/` przyszedł z sieci, czy z rejestru.
-Ścieżka repozytorium na tym komputerze też nie ma znaczenia, i to z założenia przepisu:
-w kontenerze repozytorium jest zawsze w `/src`, a `vendor/` w `/vendor`. Heavy sprawdza to
-w każdym przebiegu z e2e (`e2e-cell-image`): dwie budowy z dwóch klonów, jako dwaj użytkownicy,
-jedna z `vendor/` z rejestru, druga z `vendor/` pobranego z sieci do osobnego `CARGO_HOME`.
+nie zależy nic poza commitami komórki i jej źródeł oraz architekturą: ścieżki (`/tmp/tree`,
+`/vendor`, `/tmp`), czasy (0), właściciel (0:0), prawa, kolejność wpisów i JSON są stałe. Nie
+zależy od nich też użytkownik kontenera (`AURA_CELL_BUILD_USER`) ani to, czy `vendor/` przyszedł
+z sieci, czy z rejestru. Ścieżki na tym komputerze też nie mają znaczenia: drzewo budowy jest
+zawsze w `/tmp/tree`, a `vendor/` w `/vendor`. Heavy sprawdza to w każdym przebiegu z e2e
+(`e2e-cell-image`). Nasza budowa bierze źródła z migawki workspace'u i `vendor/` z rejestru.
+Druga to osoba z zewnątrz: w pustym katalogu ma tylko klony komórki i czterech źródeł (bez
+korzenia i mirror.lock), klonuje je `clone.sh`, pobiera `vendor/` z sieci i buduje jako inny
+użytkownik. Obie muszą dać ten sam digest i cały układ OCI. Dopóki repozytoria są prywatne, klony
+są lokalne.
+
+Commit źródła zmienia digest obrazu, więc zmiana idzie w kolejności: źródła, od których zależy
+SDK (korea, SDK łańcucha), potem SDK aury, potem strażnik, potem aura-cell z `heavy cell-sources
+--write`, który bierze commity z czystych checkoutów źródeł, a na końcu mirror.lock z migawką
+wszystkich. Commity źródeł muszą być na origin, zanim commit komórki trafi na origin, bo
+`clone.sh` klonuje z adresów.
+
 Atestowany jest tylko obraz amd64. Obraz arm64 to localnet na Macu, którego heavy nie porównuje.
 axmx buduje obraz localnetu tym samym przepisem.
 
@@ -274,4 +302,7 @@ generacja, czas życia, prawdziwe pakiety SDK), serwer przez prawdziwy TLS na Li
 z klientem, który przypina klucz jak weryfikator, z domeną sekretów na atrapie strażnika
 i atrapie klucza oferty, droga klucza stanu przez prawdziwy pakiet, `serve` i strażnika aury
 (dowód trzymania klucza, stan w `/info`, powtórka, drugi pakiet), oraz `report_data` z najmami
-wektorów znanych FW-279 z SDK aury.
+wektorów znanych FW-279 z SDK aury. `tests/recipe.rs` sprawdza skrypty przepisu bez Dockera na
+prawdziwych repozytoriach git (klon w commicie z `image/sources`, odmowa innego i niepełnego
+commitu, `check.sh` na checkoutach i migawce, drzewo budowy z samych źródeł i jego odmowy). Obie
+budowy obrazu przepisem sprawdza krok `e2e-cell-image` heavy.

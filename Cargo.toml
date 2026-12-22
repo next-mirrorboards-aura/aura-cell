@@ -1,8 +1,8 @@
 # aura-cell ma własny korzeń Cargo i własny Cargo.lock, poza workspace'em korzenia (AF-Q226,
 # FW-278): obraz mierzony w atestacji każdy buduje sam do tego samego skrótu z tego publicznego
-# repo i publicznych repozytoriów strażnika, SDK i korei, które przepis obrazu kładzie pod ich
-# ścieżkami w workspace'ie (AF-Q278, droga b'). Wersje wspólnych zależności są te same co
-# w Cargo.lock korzenia; pilnuje tego krok cell-locks heavy.
+# repo i publicznych repozytoriów strażnika, SDK aury, SDK łańcucha i korei, które przepis obrazu
+# kładzie pod ich ścieżkami w workspace'ie (AF-Q278, droga b', image/sources). Wersje wspólnych
+# zależności są te same co w Cargo.lock korzenia; pilnuje tego krok cargo-locks heavy.
 [workspace]
 resolver = "3"
 

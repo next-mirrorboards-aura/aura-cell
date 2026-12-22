@@ -1,16 +1,17 @@
 #!/bin/sh
-# Wnętrze image/build.sh, w przypiętym obrazie budowania bez sieci: buduje statyczną binarkę
-# aura-cell na architekturę AURA_CELL_ARCH ze źródeł zależności w /vendor i składa z niej obraz
-# OCI, który wypisuje jako tar na standardowe wyjście (dziennik budowy idzie na standardowe
-# wyjście błędów). Wszystko, od czego zależą bajty obrazu, jest tu stałe: ścieżki (/src, /vendor,
-# /tmp), czasy (0), właściciel (0:0), prawa, kolejność wpisów i JSON.
+# Wnętrze image/build.sh, w przypiętym obrazie budowania bez sieci: składa drzewo budowy
+# (image/tree.sh: komórka z /cell, źródła z workspace'u z /sources), buduje w nim statyczną
+# binarkę aura-cell na architekturę AURA_CELL_ARCH ze źródeł zależności w /vendor i składa z niej
+# obraz OCI, który wypisuje jako tar na standardowe wyjście (dziennik budowy idzie na standardowe
+# wyjście błędów). Wszystko, od czego zależą bajty obrazu, jest tu stałe: ścieżki (/tmp/tree,
+# /vendor, /tmp), czasy (0), właściciel (0:0), prawa, kolejność wpisów i JSON.
 set -eu
 umask 022
 
 export HOME=/tmp CARGO_HOME=/tmp/cargo-home CARGO_TARGET_DIR=/tmp/target SOURCE_DATE_EPOCH=0
 # Statyczna glibc: aura-cell nie rozwiązuje nazw ani nie ładuje modułów, więc obraz to sama
 # binarka. --target trzyma flagi z dala od skryptów budowy i makr.
-export RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=/src=/aura-cell"
+export RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=/tmp/tree=/workspace"
 case $AURA_CELL_ARCH in
 amd64) target=x86_64-unknown-linux-gnu ;;
 arm64) target=aarch64-unknown-linux-gnu ;;
@@ -20,6 +21,8 @@ arm64) target=aarch64-unknown-linux-gnu ;;
 	;;
 esac
 
+at=$(sh /cell/image/tree.sh /sources /cell /tmp/tree)
+cd "/tmp/tree/$at"
 cargo build --release --locked --offline --target "$target" \
 	--config 'source.crates-io.replace-with="vendored"' \
 	--config 'source.vendored.directory="/vendor"' >&2

@@ -1,5 +1,6 @@
 # Obraz aura-cell w GHCR, zbudowany przepisem z image/ (FW-278): ten sam digest, który każdy
-# dostaje z image/fetch.sh i image/build.sh na tym commicie. Wyłączony, dopóki nie ma decyzji
+# dostaje z image/clone.sh, image/fetch.sh i image/build.sh na tym commicie (źródła z workspace'u
+# w commitach z image/sources). Wyłączony, dopóki nie ma decyzji
 # o publikacji (AF-Q226).
 name: image
 
@@ -28,8 +29,9 @@ jobs:
       - name: Build the image
         working-directory: aura-cell
         run: |
-          image/fetch.sh vendor
-          image/build.sh vendor out amd64 | tee digest
+          image/clone.sh sources
+          image/fetch.sh sources vendor
+          image/build.sh sources vendor out amd64 | tee digest
       - name: Push the layout as it is
         working-directory: aura-cell
         env:
