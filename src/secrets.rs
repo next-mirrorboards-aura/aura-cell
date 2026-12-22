@@ -334,7 +334,10 @@ impl Offers {
     }
 
     /// Otwiera `package` dla `recipient` żywym kluczem generacji `generation`; klucz, który
-    /// otworzył, ginie. Daje klucz stanu i klucz publiczny oferty.
+    /// otworzył, ginie. Daje klucz stanu i klucz publiczny oferty. Gdy żaden nie otworzy, odmowa to
+    /// ta klucza, dla którego jest pakiet: `RecipientKey` mówi tylko, że pakiet nie jest dla danego
+    /// klucza, więc nie zakrywa odmowy innego klucza (M2 przeglądu kodu S7.3: trwałe
+    /// `recipient_guard` nie staje się przejściowym `recipient_key` przy dwóch żywych ofertach).
     pub fn open(
         &self,
         generation: u64,
@@ -359,7 +362,13 @@ impl Offers {
                     keys.remove(index);
                     return Err(spent);
                 }
-                Err(kept) => refusal = kept,
+                Err(kept) => {
+                    if kept != OpenRefusal::Kept(Package::RecipientKey)
+                        || refusal == OpenRefusal::Kept(Package::NoOffer)
+                    {
+                        refusal = kept;
+                    }
+                }
             }
         }
         Err(refusal)
@@ -757,6 +766,36 @@ pub(crate) mod tests {
             OpenRefusal::Kept(Package::Format)
         );
         assert!(offers.open(1, &package, &cell_recipient(), now).is_ok());
+    }
+
+    /// Przy dwóch żywych ofertach pakiet dla jednej z nich z inną usługą to odmowa strażnika, nie
+    /// klucza, bez względu na to, która oferta jest nowsza.
+    #[test]
+    fn a_package_for_another_guard_is_refused_as_such_with_two_offers() {
+        let offers = Offers::new(Arc::new(CellOpener));
+        let start = Instant::now();
+        let (older, _) = offers.for_quote(1, start).unwrap();
+        let late = start + OFFER_LIFETIME - OFFER_MARGIN + Duration::from_secs(1);
+        let (newer, _) = offers.for_quote(1, late).unwrap();
+        assert_ne!(older, newer);
+        let state_key: &[(&str, &[u8])] = &[(STATE_KEY_SECRET, &[0x5e; 32])];
+        let other = Service::parse("mania/other").unwrap();
+        for public in [older, newer] {
+            let package = sealed(public, &other, state_key);
+            assert_eq!(
+                offers
+                    .open(1, &package, &cell_recipient(), late)
+                    .unwrap_err(),
+                OpenRefusal::Kept(Package::RecipientGuard)
+            );
+        }
+        let elsewhere = sealed([0x77; 32], &echo(), state_key);
+        assert_eq!(
+            offers
+                .open(1, &elsewhere, &cell_recipient(), late)
+                .unwrap_err(),
+            OpenRefusal::Kept(Package::RecipientKey)
+        );
     }
 
     /// Pakiet, który się otwiera, ale nie niesie samego klucza stanu, zużywa klucz: oferty go
