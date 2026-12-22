@@ -189,25 +189,33 @@ pub fn receive(control: impl AsFd) -> Result<Option<Control>, ControlError> {
     Ok(Some(message))
 }
 
-/// Nasłuchujące gniazdo strumieniowe IPv4 albo IPv6.
+/// Nasłuchujące gniazdo strumieniowe IPv4 albo IPv6. Deskryptor, który nie jest gniazdem
+/// (`ENOTSOCK` przy pytaniu o rodzaj), to ta sama nazwana odmowa.
 fn check_listener(socket: BorrowedFd<'_>) -> Result<(), ControlError> {
-    let domain = rustix::net::sockopt::socket_domain(socket).map_err(io::Error::from)?;
-    if rustix::net::sockopt::socket_type(socket).map_err(io::Error::from)? != SocketType::STREAM
-        || (domain != AddressFamily::INET && domain != AddressFamily::INET6)
-        || !rustix::net::sockopt::socket_acceptconn(socket).map_err(io::Error::from)?
-    {
+    let listener = (|| {
+        let domain = rustix::net::sockopt::socket_domain(socket)?;
+        Ok::<_, rustix::io::Errno>(
+            rustix::net::sockopt::socket_type(socket)? == SocketType::STREAM
+                && (domain == AddressFamily::INET || domain == AddressFamily::INET6)
+                && rustix::net::sockopt::socket_acceptconn(socket)?,
+        )
+    })();
+    if listener != Ok(true) {
         return Err(ControlError::Socket("listener"));
     }
     Ok(())
 }
 
-/// Gniazdo `AF_UNIX`/`SOCK_SEQPACKET`, które nie nasłuchuje.
+/// Gniazdo `AF_UNIX`/`SOCK_SEQPACKET`, które nie nasłuchuje; nie-gniazdo to ta sama odmowa.
 fn check_link(socket: BorrowedFd<'_>) -> Result<(), ControlError> {
-    if rustix::net::sockopt::socket_type(socket).map_err(io::Error::from)? != SocketType::SEQPACKET
-        || rustix::net::sockopt::socket_domain(socket).map_err(io::Error::from)?
-            != AddressFamily::UNIX
-        || rustix::net::sockopt::socket_acceptconn(socket).map_err(io::Error::from)?
-    {
+    let link = (|| {
+        Ok::<_, rustix::io::Errno>(
+            rustix::net::sockopt::socket_type(socket)? == SocketType::SEQPACKET
+                && rustix::net::sockopt::socket_domain(socket)? == AddressFamily::UNIX
+                && !rustix::net::sockopt::socket_acceptconn(socket)?,
+        )
+    })();
+    if link != Ok(true) {
         return Err(ControlError::Socket("link"));
     }
     Ok(())
@@ -351,7 +359,14 @@ mod tests {
         let (link, _peer) = pair().unwrap();
         let (listener, link) = (listener.as_fd(), link.as_fd());
 
+        // Bufor ma miejsce na bajt więcej: wiadomość o bajt dłuższa ma złą długość, o dwa dłuższa
+        // jest ucięta.
         let mut longer = message(START).to_vec();
+        longer.push(0);
+        assert!(matches!(
+            raw(&longer, &[listener, link]),
+            Err(ControlError::Length(length)) if length == MESSAGE + 1
+        ));
         longer.push(0);
         assert!(matches!(
             raw(&longer, &[listener, link]),
@@ -379,10 +394,11 @@ mod tests {
             raw(&message(RELINK), &[link, link]),
             Err(ControlError::Descriptors { kind: 2, count: 2 })
         ));
-        // Trzy deskryptory nie mieszczą się w miejscu na dwa.
+        // Trzy deskryptory to odmowa: ucięta, gdy nie mieszczą się w miejscu na dwa, albo o złej
+        // liczbie, gdy miejsce od rustix ma zapas wyrównania (Linux x86_64: mieści trzy).
         assert!(matches!(
             raw(&message(START), &[listener, link, link]),
-            Err(ControlError::Truncated)
+            Err(ControlError::Truncated | ControlError::Descriptors { kind: 1, count: 3 })
         ));
     }
 
