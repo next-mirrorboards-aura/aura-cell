@@ -157,6 +157,7 @@ dependencies = [
  "base64 0.22.1",
  "bech32",
  "buffa",
+ "buffa-descriptor",
  "buffa-types",
  "bytes",
  "connectrpc",
