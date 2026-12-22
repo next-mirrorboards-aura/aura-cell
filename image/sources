@@ -3,6 +3,6 @@
 # image/clone.sh klonuje według nich. Nie edytować ręcznie.
 cell core/aura/aura-chain/aura-cell
 source core-libraries/korea/korea https://github.com/next-mirrorboards-korea/korea.git caa82172df1636c814bb41267c0339fb958f14e9
-source core/aura/aura-chain/aura-chain-sdk https://github.com/next-mirrorboards-aura/aura-chain-sdk.git e32bb470231ca9df4adce25784b2f7606fc4ac0e
+source core/aura/aura-chain/aura-chain-sdk https://github.com/next-mirrorboards-aura/aura-chain-sdk.git 8a34c1ebaec832f8f058c7c33266b2a172f3a6c2
 source core/aura/aura-chain/aura-guard https://github.com/next-mirrorboards-aura/aura-guard.git 502e0bdbe623247e0e8ef6df26daf5c9fb281488
 source core/mirrorboards/mirrorboards-chain/mirrorboards-chain-sdk https://github.com/next-mirrorboards-mirrorboards/mirrorboards-chain-sdk.git 5cbda239a77d999d1482571e1a7c2465de4abaed
