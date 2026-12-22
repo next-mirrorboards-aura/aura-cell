@@ -213,6 +213,7 @@ impl GuardDirectories {
             ("AURA_GUARD_INSTALLATION", "aura-test".to_owned()),
             ("AURA_GUARD_SERVICE", "127.0.0.1:9".to_owned()),
             ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo".to_owned()),
+            ("AURA_GUARD_CATALOG_VERSION", "1".to_owned()),
             ("AURA_GUARD_SERVICE_IDENTITY", SERVICE.to_owned()),
             ("AURA_GUARD_STATE", path(self.state.path())),
             ("AURA_GUARD_SENDER", SENDER.to_owned()),
