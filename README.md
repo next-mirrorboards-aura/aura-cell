@@ -131,8 +131,8 @@ Kod komórki działa tylko na Linuksie (gniazda `SOCK_SEQPACKET`, `prctl`, `/pro
 systemie `aura-cell` kończy się od razu błędem.
 
 `aura-cell` bez argumentów to nadzorca, PID 1 kontenera. Najpierw czyta ustawienia (porty, najem,
-źródło raportów, środowisko strażnika): zła konfiguracja kończy start od razu błędem, zanim
-komórka zajmie porty. Potem wiąże port komórki 8790 (jak wyżej) i port strażnika 791 i trzyma oba
+źródło raportów, środowisko strażnika i całą jego konfigurację, tak jak przeczyta ją strażnik):
+zła konfiguracja kończy start od razu błędem, zanim komórka zajmie porty. Potem wiąże port komórki 8790 (jak wyżej) i port strażnika 791 i trzyma oba
 gniazda przez całe życie kontenera. Dzieci to ten sam plik wykonywalny: `aura-cell serve` podaje
 raporty, a `aura-cell guard` to strażnik. Bez nadzorcy port byłby wolny od awarii dziecka do
 restartu kontenera przez kubelet, a proces najemcy, który dzieli sieć poda, mógłby go wtedy zająć
@@ -140,8 +140,13 @@ i odpowiadać jako komórka albo jako strażnik. Port strażnika jest poniżej 1
 `CAP_NET_BIND_SERVICE` nie zwiąże go nawet wtedy; port komórki przejdzie poniżej 1024 razem
 z operatorem (K17 S5).
 
-Przed cięciem K17 S4 (aura-cell z aura-guard i SDK, AF-Q278) `guard` jest zastępcą: trzyma swój
-port i łącze, ale nie odpowiada.
+`aura-cell guard` to strażnik aury (crate `aura-guard`, AF-Q278) w jednej binarce z komórką.
+Konfigurację czyta ze swojego środowiska, wywołania przyjmuje na listenerze od nadzorcy, a klucz
+stanu dostaje od `serve` łączem: `serve` otwiera pakiet funkcją `open_in_cell` SDK aury kluczem
+HPKE oferty i podaje strażnikowi sam klucz stanu z warunkami pakietu. Stan strażnika i jego
+adresata (najem, usługa, skrót konfiguracji, nadawca, epoka) łącze niesie do `serve` od razu
+i po każdej zmianie. Koniec życia strażnika, którego sam nie naprawi, kończy dziecko; nadzorca
+uruchamia nowe z nowym łączem i nowym kluczem oferty.
 
 Każde dziecko dostaje jako fd 0 swój koniec gniazda sterującego `AF_UNIX`/`SOCK_SEQPACKET`
 (`control`), jedynego kanału z nadzorcą. aura-cell nie ma kodu `unsafe` (`unsafe_code =
@@ -263,7 +268,10 @@ Włączy go decyzja o publikacji.
 na Linuksie (oba porty zajęte dla każdej rodziny adresów i `SO_REUSEPORT` przez całą przerwę po
 SIGKILL dziecka, połączenie z przerwy obsłużone, drugie dziecko nietknięte z łączem nowej
 generacji, przerwy rosnące przy szybkich awariach, `oom_score_adj` i nieczytelne środowisko dzieci,
-sonda startu), łącze ze strażnikiem na Linuksie (stan, odpowiedź po id, koniec łącza, nowa
-generacja), klucze ofert (jeden pakiet, generacja, czas życia), serwer przez prawdziwy TLS na
-Linuksie z klientem, który przypina klucz jak weryfikator, z domeną sekretów na atrapie strażnika
-i atrapie klucza oferty, oraz `report_data` z najmami wektorów znanych FW-279 z SDK aury.
+sonda startu, zła konfiguracja strażnika), łącze na Linuksie po obu stronach (stan, odpowiedź
+po id, koniec łącza, nowa generacja, każdy wynik dostawy strażnika), klucze ofert (jeden pakiet,
+generacja, czas życia, prawdziwe pakiety SDK), serwer przez prawdziwy TLS na Linuksie
+z klientem, który przypina klucz jak weryfikator, z domeną sekretów na atrapie strażnika
+i atrapie klucza oferty, droga klucza stanu przez prawdziwy pakiet, `serve` i strażnika aury
+(dowód trzymania klucza, stan w `/info`, powtórka, drugi pakiet), oraz `report_data` z najmami
+wektorów znanych FW-279 z SDK aury.

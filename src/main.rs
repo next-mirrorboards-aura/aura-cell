@@ -4,8 +4,8 @@
 //! dostaje swój listener i koniec łącza przez gniazdo sterujące ([`aura_cell::control`]).
 //! `aura-cell started` i `aura-cell ready` to sondy operatora (startu i gotowości).
 //!
-//! Przed cięciem K17 S4 (AF-Q278: aura-cell z aura-guard i SDK) `guard` to zastępca: trzyma swój
-//! port i łącze, nie odpowiada i nie obsługuje wywołań.
+//! `guard` to strażnik aury (crate `aura-guard`) w tym samym procesie co jego łącze z `serve`
+//! (AF-Q278): obraz komórki niesie jedną binarkę.
 
 use std::process::ExitCode;
 
@@ -33,9 +33,13 @@ mod cell {
     use aura_cell::inbox::Inbox;
     use aura_cell::report::{self, Reporter, System, TSM_REPORT, Tsm};
     use aura_cell::secrets::CellOpener;
+    use aura_cell::serve_link::ServeLink;
     use aura_cell::server::{self, Cell, Limits};
     use aura_cell::source::PodAddresses;
     use aura_cell::supervisor::Child;
+    use aura_guard::life::Started;
+    use korea::envelope::{Envelope as _, Variables};
+    use korea::server::ServerEnvelope;
     use tokio::signal::unix::{SignalKind, signal};
 
     pub fn main() -> ExitCode {
@@ -89,6 +93,13 @@ mod cell {
         config::source(variable)?;
         let variables: Vec<_> = std::env::vars_os().collect();
         let mut guard_environment = config::guard_environment(variables.clone())?;
+        // Konfigurację strażnika czyta strażnik, z adresem nasłuchu, który podaje mu nadzorca.
+        aura_guard::config::Config::read(&Variables::from_os_pairs(
+            guard_environment
+                .iter()
+                .cloned()
+                .chain([config::guard_listen(guard_port)]),
+        ))?;
         let program = std::env::current_exe()?;
 
         let socket = server::bind(port)?;
@@ -190,24 +201,55 @@ mod cell {
         ))
     }
 
-    /// Zastępca strażnika do cięcia K17 S4: trzyma listener i łącze, aż nadzorca go zatrzyma.
+    /// Dziecko `guard`: strażnik aury (`aura_guard`) na listenerze od nadzorcy. Konfigurację czyta
+    /// ze środowiska, które nadzorca mu podał (jego koperty, najem i adres nasłuchu), klucz stanu
+    /// dostaje od `serve` łączem ([`ServeLink`]), a jego stan wraca tym łączem do `serve`. Koniec
+    /// życia strażnika (awaria, której sam nie naprawi) to koniec dziecka: nadzorca uruchamia
+    /// nowe z nowym łączem, a stary klucz oferty z nim ginie.
     fn guard() -> Outcome {
         harden()?;
+        let variables = Variables::from_os_pairs(std::env::vars_os());
+        let config = aura_guard::config::Config::read(&variables)?;
+        let envelope = ServerEnvelope::read(&variables)?;
         let (control, generation, listener, link) = child()?;
         let runtime = runtime()?;
         runtime.block_on(async move {
             let mut receiver = Receiver::new(control)?;
-            tracing::info!(
-                generation,
-                "a guard stand-in: it holds its port and link until the cut"
-            );
-            let mut link = link;
-            stopped(&mut receiver, |_, new| {
-                link = new;
-                Ok(())
-            })
-            .await?;
-            drop((link, listener));
+            let (deliver, deliveries) = tokio::sync::mpsc::channel(1);
+            let Started {
+                guard,
+                life,
+                stage,
+                addressee,
+                serving,
+            } = aura_guard::life::start(config, deliveries)?;
+            let serve_link = ServeLink::new(addressee, stage, deliver)?;
+            serve_link.relink(generation, link)?;
+            tokio::spawn(Arc::clone(&serve_link).push());
+
+            let server =
+                korea::server::Server::on(std::net::TcpListener::from(listener), &envelope)?
+                    .ready_when(serving);
+            tracing::info!(address = %server.local_addr(), generation, "guarding");
+            let (stopping, stop) = tokio::sync::oneshot::channel();
+            let following = tokio::spawn(async move {
+                let outcome = stopped(&mut receiver, |generation, link| {
+                    serve_link
+                        .relink(generation, link)
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+                let _ = stopping.send(());
+                outcome
+            });
+            let shutdown = async move {
+                let _ = stop.await;
+            };
+            tokio::select! {
+                served = server.serve_http(guard, &[], shutdown) => served?,
+                ended = life => return Err(format!("the guard ended: {ended}").into()),
+            }
+            following.await??;
             Ok(())
         })
     }

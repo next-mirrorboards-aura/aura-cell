@@ -14,6 +14,7 @@
 //! - [`ready`]: sonda operatora, czy porty trzymają procesy tego kontenera, a dzieci żyją;
 //! - [`link`]: ramki łącza `serve` ↔ strażnik;
 //! - [`guard_link`]: łącze ze strażnikiem po stronie `serve` (tylko Linux);
+//! - [`serve_link`]: łącze z `serve` po stronie strażnika (tylko Linux);
 //! - [`inbox`]: skrzynka sekretów `serve`, łącze i klucze ofert razem (tylko Linux);
 //! - [`secrets`]: klucz HPKE oferty i otwarcie pakietu w `serve`;
 //! - [`config`]: ustawienia `AURA_CELL_*` od operatora.
@@ -31,6 +32,8 @@ pub mod rate;
 pub mod ready;
 pub mod report;
 pub mod secrets;
+#[cfg(target_os = "linux")]
+pub mod serve_link;
 #[cfg(target_os = "linux")]
 pub mod server;
 pub mod source;

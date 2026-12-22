@@ -143,11 +143,20 @@ impl Opener for FakeOpener {
 /// Usługa strażnika w testach.
 const SERVICE: &str = "mania/echo";
 
-/// Klucz nadawcy w testach: punkt bazowy Ed25519.
+/// Klucz nadawcy sekretów strażników testów: klucz publiczny ziarna [`SENDER_SEED`].
+const SENDER: &str = "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618";
+
+/// Ziarno klucza podpisu nadawcy [`SENDER`].
+const SENDER_SEED: [u8; 32] = [9; 32];
+
+/// Klucz nadawcy w testach: [`SENDER`].
 fn sender() -> SenderKey {
-    let mut base = [0x66; 32];
-    base[0] = 0x58;
-    SenderKey::from_bytes(base).unwrap()
+    SenderKey::from_bytes(
+        ed25519_consensus::SigningKey::from(SENDER_SEED)
+            .verification_key()
+            .to_bytes(),
+    )
+    .unwrap()
 }
 
 /// Klucz stanu w pakietach testów.
@@ -173,6 +182,49 @@ fn ready(stage: GuardStage) -> Ready {
         lease: lease(),
         sender: sender(),
         epoch: 1,
+    }
+}
+
+/// Katalog stanu i katalog tokenu jednego strażnika; znikają z nim.
+struct GuardDirectories {
+    state: tempfile::TempDir,
+    tokens: tempfile::TempDir,
+}
+
+impl GuardDirectories {
+    fn new() -> GuardDirectories {
+        GuardDirectories {
+            state: tempfile::tempdir().unwrap(),
+            tokens: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    /// Pełna konfiguracja strażnika: węzły, których strażnik bez klucza stanu nie pyta,
+    /// usługa [`SERVICE`] i nadawca [`SENDER`].
+    fn variables(&self) -> Vec<(String, String)> {
+        let path = |path: &Path| path.to_str().unwrap().to_owned();
+        [
+            ("AURA_GUARD_AURA", "127.0.0.1:9".to_owned()),
+            ("AURA_GUARD_AURA_RPC", "127.0.0.1:9".to_owned()),
+            ("AURA_GUARD_CHECKPOINT_HEIGHT", "3".to_owned()),
+            ("AURA_GUARD_CHECKPOINT_HASH", "01".repeat(32)),
+            ("AURA_GUARD_CHAIN", "127.0.0.1:9".to_owned()),
+            ("AURA_GUARD_CHAIN_ID", "mirrorboards-test".to_owned()),
+            ("AURA_GUARD_INSTALLATION", "aura-test".to_owned()),
+            ("AURA_GUARD_SERVICE", "127.0.0.1:9".to_owned()),
+            ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo".to_owned()),
+            ("AURA_GUARD_SERVICE_IDENTITY", SERVICE.to_owned()),
+            ("AURA_GUARD_STATE", path(self.state.path())),
+            ("AURA_GUARD_SENDER", SENDER.to_owned()),
+            ("AURA_GUARD_EPOCH", "1".to_owned()),
+            (
+                "KOREA_CALLER_GUARD_TOKEN_FILE",
+                path(&self.tokens.path().join("token")),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect()
     }
 }
 
@@ -279,13 +331,15 @@ impl Running {
     }
 
     async fn start_with(reporter: Reporter, limits: Limits) -> Running {
+        Running::start_opening(reporter, limits, Arc::new(FakeOpener::default())).await
+    }
+
+    /// Komórka testu z kluczami ofert z `opener`.
+    async fn start_opening(reporter: Reporter, limits: Limits, opener: Arc<dyn Opener>) -> Running {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let link = Arc::new(GuardLink::default());
-        let inbox = Arc::new(Inbox::new(
-            Arc::clone(&link),
-            Arc::new(FakeOpener::default()),
-        ));
+        let inbox = Arc::new(Inbox::new(Arc::clone(&link), opener));
         tokio::spawn(Arc::clone(&inbox).follow());
         let cell = Arc::new(Cell {
             reporter,
@@ -1114,6 +1168,161 @@ async fn a_package_goes_to_the_guard_and_its_proof_comes_back() {
     cell.stop().await;
 }
 
+/// Prawdziwy strażnik (`aura_guard::life`) na końcu łącza komórki, z konfiguracją dla jej najmu.
+struct RealGuard {
+    addressee: aura_guard::life::Addressee,
+    _directories: GuardDirectories,
+}
+
+impl RealGuard {
+    /// Strażnik na łączu generacji `generation` komórki `cell`; jego życie biegnie w tle.
+    fn start(cell: &Running, generation: u64) -> RealGuard {
+        let directories = GuardDirectories::new();
+        let mut variables = directories.variables();
+        variables.push(("AURA_CELL_LEASE".to_owned(), lease().to_string()));
+        let config = aura_guard::config::Config::read(&korea::envelope::Variables::from_pairs(
+            variables
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        ))
+        .unwrap();
+        let (deliver, deliveries) = tokio::sync::mpsc::channel(1);
+        let aura_guard::life::Started {
+            life,
+            stage,
+            addressee,
+            ..
+        } = aura_guard::life::start(config, deliveries).unwrap();
+        let serve_link =
+            aura_cell::serve_link::ServeLink::new(addressee.clone(), stage, deliver).unwrap();
+        let (serve_end, guard_end) = aura_cell::control::pair().unwrap();
+        serve_link.relink(generation, guard_end).unwrap();
+        tokio::spawn(Arc::clone(&serve_link).push());
+        tokio::spawn(life);
+        cell.link.relink(generation, serve_end).unwrap();
+        RealGuard {
+            addressee,
+            _directories: directories,
+        }
+    }
+
+    /// Pakiet z kluczem stanu [`STATE_KEY`] od nadawcy [`SENDER`] dla oferty `quote` z kluczem
+    /// `key`, na żądanie z [`nonce`], dla tego strażnika.
+    fn package(&self, quote: &Value, key: [u8; 32]) -> Vec<u8> {
+        use aura_chain_sdk::cell::quote::{Isolation, LOCALNET_CHAIN_ID, Quote};
+        use aura_chain_sdk::secrets::{
+            self, Offer, STATE_KEY_SECRET, Secrets, ServiceBinding, SystemRandom, Terms,
+        };
+
+        let text = |name: &str| quote[name].as_str().unwrap().to_owned();
+        let offer = Offer {
+            quote: Quote {
+                report: text("report"),
+                cert_chain: text("cert_chain"),
+                tee_platform: text("tee_platform"),
+                auxblob: text("auxblob"),
+                tls_bound: quote["tls_bound"].as_bool().unwrap(),
+            },
+            hpke_key: key,
+        };
+        let mut state_key = Secrets::new();
+        state_key
+            .insert(STATE_KEY_SECRET, Zeroizing::new(STATE_KEY.to_vec()))
+            .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        secrets::seal_for_cell(
+            &secrets::Cell {
+                lease: &lease(),
+                service: &Service::parse(SERVICE).unwrap(),
+                isolation: Isolation::Tee,
+                chain_id: LOCALNET_CHAIN_ID,
+            },
+            &nonce(),
+            &offer,
+            ServiceBinding::NotCheckedDevOrNone,
+            &Terms {
+                epoch: self.addressee.epoch,
+                issued_at: now,
+                min_height: 1,
+                config: self.addressee.config,
+            },
+            &state_key,
+            &ed25519_consensus::SigningKey::from(SENDER_SEED),
+            &mut SystemRandom,
+        )
+        .unwrap()
+    }
+}
+
+/// M9 przeglądu planu S4: droga klucza stanu przez prawdziwe części. Nadawca pieczętuje pakiet
+/// SDK dla raportu komórki, `serve` otwiera go kluczem HPKE oferty i podaje łączem strażnikowi
+/// aury, który bierze klucz i odpowiada dowodem trzymania klucza; jego stan wraca do `/info`.
+/// Powtórka pakietu nie przechodzi, a pakiet dla nowej oferty strażnik z kluczem odrzuca.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_package_reaches_a_real_guard() {
+    let cell = Running::start_opening(
+        Reporter::Dev,
+        Limits {
+            pod_secrets: true,
+            ..Limits::CELL
+        },
+        Arc::new(aura_cell::secrets::CellOpener),
+    )
+    .await;
+    let guard = RealGuard::start(&cell, 1);
+    let mut state = cell.link.state();
+    let stage = |stage: GuardStage| {
+        move |linked: &Option<aura_cell::guard_link::Linked>| {
+            linked
+                .as_ref()
+                .and_then(|linked| linked.ready.as_ref())
+                .is_some_and(|ready| ready.stage == stage)
+        }
+    };
+    state
+        .wait_for(stage(GuardStage::AwaitingSecrets))
+        .await
+        .unwrap();
+
+    let quote = call(cell.address, "POST", "/quote", &secrets_quote())
+        .await
+        .json();
+    let key: [u8; 32] = decode(&quote["hpke_key"]).try_into().unwrap();
+    let package = guard.package(&quote, key);
+    let answer = deliver(cell.address, &package).await;
+    assert_eq!(answer.status, 200, "{}", answer.text());
+    let answered = answer.json();
+    assert_eq!(answered["outcome"], "accepted");
+    let held: [u8; 32] = decode(&answered["held"]).try_into().unwrap();
+    assert!(aura_chain_sdk::secrets::verify_held(
+        &STATE_KEY, &key, &held
+    ));
+
+    state.wait_for(stage(GuardStage::Starting)).await.unwrap();
+    let info = call(cell.address, "GET", "/info", b"").await.json();
+    assert_eq!(
+        info["guard"],
+        json!({ "generation": 1, "stage": "starting" })
+    );
+
+    let again = deliver(cell.address, &package).await;
+    assert_eq!((again.status, again.text().as_str()), (422, "no_offer"));
+
+    let quote = call(cell.address, "POST", "/quote", &secrets_quote())
+        .await
+        .json();
+    let next: [u8; 32] = decode(&quote["hpke_key"]).try_into().unwrap();
+    assert_ne!(next, key);
+    let held = deliver(cell.address, &guard.package(&quote, next)).await;
+    assert_eq!(held.status, 409, "{}", held.text());
+    assert!(held.text().starts_with("key_held: "), "{}", held.text());
+
+    cell.stop().await;
+}
+
 /// AF-Q282: klucz oferty żyje tyle co jeden proces strażnika. Pakiet na klucz generacji N nie
 /// otwiera się po restarcie strażnika (generacja N+1), a raport N+1 ma inny klucz.
 #[tokio::test]
@@ -1468,6 +1677,7 @@ mod supervised {
     /// zamyka się z końcem stderr) i wątek, który czyta stderr.
     struct Spawned {
         process: std::process::Child,
+        _guard: GuardDirectories,
         log: Arc<Mutex<String>>,
         holding: std::sync::mpsc::Receiver<Option<(u16, u16)>>,
         reader: std::thread::JoinHandle<()>,
@@ -1477,6 +1687,7 @@ mod supervised {
     /// z dziennikiem z jego stderr i stderr jego dzieci.
     struct Supervised {
         process: std::process::Child,
+        _guard: GuardDirectories,
         port: u16,
         guard_port: u16,
         log: Arc<Mutex<String>>,
@@ -1509,6 +1720,7 @@ mod supervised {
         fn with(environment: &[(&str, &str)]) -> Supervised {
             let Spawned {
                 mut process,
+                _guard,
                 log,
                 holding,
                 ..
@@ -1527,6 +1739,7 @@ mod supervised {
 
             Supervised {
                 process,
+                _guard,
                 port,
                 guard_port,
                 log,
@@ -1534,10 +1747,13 @@ mod supervised {
         }
 
         /// Nadzorca na portach od systemu z wątkiem, który czyta jego stderr do dziennika i podaje
-        /// porty z wiersza `holding the ports`.
+        /// porty z wiersza `holding the ports`. Strażnik ma pełną konfigurację z katalogami
+        /// tego nadzorcy; `environment` ją uzupełnia albo nadpisuje.
         fn spawn(environment: &[(&str, &str)]) -> Spawned {
+            let guard = GuardDirectories::new();
             let mut process = std::process::Command::new(env!("CARGO_BIN_EXE_aura-cell"))
                 .env_clear()
+                .envs(guard.variables())
                 .envs(environment.iter().copied())
                 .env("AURA_CELL_PORT", "0")
                 .env("AURA_CELL_GUARD_PORT", "0")
@@ -1565,6 +1781,7 @@ mod supervised {
 
             Spawned {
                 process,
+                _guard: guard,
                 log,
                 holding,
                 reader,
@@ -1838,6 +2055,25 @@ mod supervised {
                     ("KOREA_SERVER_LISTEN", "[::]:1"),
                 ],
             ),
+            (
+                "a variable the guard does not know",
+                vec![
+                    ("AURA_CELL_DEV", "1"),
+                    ("AURA_CELL_LEASE", "LEASE"),
+                    ("AURA_GUARD_UNKNOWN", "1"),
+                ],
+            ),
+            (
+                "a sender of small order",
+                vec![
+                    ("AURA_CELL_DEV", "1"),
+                    ("AURA_CELL_LEASE", "LEASE"),
+                    (
+                        "AURA_GUARD_SENDER",
+                        "0100000000000000000000000000000000000000000000000000000000000000",
+                    ),
+                ],
+            ),
         ] {
             let lease = lease().to_string();
             let environment: Vec<(&str, &str)> = environment
@@ -1858,6 +2094,7 @@ mod supervised {
                 log,
                 holding,
                 reader,
+                ..
             } = Supervised::spawn(&environment);
             // Koniec stderr zamyka kanał: nadzorca skończył się bez wiersza `holding the ports`.
             let held = holding.recv_timeout(HUNG);
@@ -2013,13 +2250,13 @@ mod supervised {
     /// Oboje dzieci padają pierwsze przy braku pamięci, nie dają się zrzucić ani podejrzeć
     /// (`/proc/<pid>/environ` nieczytelne dla innych procesów tego użytkownika), a cała sonda
     /// startu przechodzi z nadzorcą jako rodzicem. Sonda gotowości czeka na klucz stanu
-    /// strażnika, którego zastępca przed cięciem K17 S4 nigdy nie ma.
+    /// strażnika, którego bez dostawy nie ma.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_children_go_first_when_memory_runs_out_and_the_start_probe_passes() {
         let cell = Supervised::with(&[
             ("AURA_CELL_DEV", "1"),
             ("AURA_CELL_LEASE", &lease().to_string()),
-            ("AURA_GUARD_SECRET_LOOKING", "do-not-show"),
+            ("AURA_GUARD_EPOCH", "7"),
         ]);
         cell.healthy().await;
         cell.wait_children("guard", 1).await;
