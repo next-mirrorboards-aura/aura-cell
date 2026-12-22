@@ -123,6 +123,7 @@ dependencies = [
  "base64 0.22.1",
  "bech32",
  "bytes",
+ "ed25519-consensus",
  "getrandom 0.4.4",
  "http",
  "http-body-util",

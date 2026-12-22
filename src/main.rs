@@ -32,7 +32,7 @@ mod cell {
     use aura_cell::guard_link::GuardLink;
     use aura_cell::inbox::Inbox;
     use aura_cell::report::{self, Reporter, System, TSM_REPORT, Tsm};
-    use aura_cell::secrets::{NoKey, OfferKey, Opener};
+    use aura_cell::secrets::CellOpener;
     use aura_cell::server::{self, Cell, Limits};
     use aura_cell::source::PodAddresses;
     use aura_cell::supervisor::Child;
@@ -172,7 +172,7 @@ mod cell {
             guard_link.relink(generation, link)?;
             guard_link
         };
-        let inbox = Arc::new(Inbox::new(Arc::clone(&link), Arc::new(Unopened)));
+        let inbox = Arc::new(Inbox::new(Arc::clone(&link), Arc::new(CellOpener)));
         let pod = PodAddresses::read(Path::new("/proc"))?;
         let cell = Arc::new(Cell {
             reporter,
@@ -188,17 +188,6 @@ mod cell {
             Receiver::new(control)?,
             generation,
         ))
-    }
-
-    /// Źródło kluczy ofert przed cięciem K17 S4: zastępca strażnika nie podaje stanu, więc `serve`
-    /// nie dochodzi do klucza oferty; cięcie podaje tu `open_in_cell` z SDK aury.
-    #[derive(Debug)]
-    struct Unopened;
-
-    impl Opener for Unopened {
-        fn generate(&self) -> Result<Box<dyn OfferKey>, NoKey> {
-            Err(NoKey("the cell opens no package before the cut"))
-        }
     }
 
     /// Zastępca strażnika do cięcia K17 S4: trzyma listener i łącze, aż nadzorca go zatrzyma.

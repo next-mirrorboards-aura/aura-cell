@@ -10,8 +10,8 @@
 //! klucz, gdy bieżącemu zostało mniej niż [`OFFER_MARGIN`]; poprzedni otwiera jeszcze do swojego
 //! końca, więc nadawca, który go właśnie dostał, zdąży.
 //!
-//! Samo otwarcie robi [`Opener`]: w komórce `aura_chain_sdk::secrets::open_in_cell`, w testach
-//! atrapa.
+//! Samo otwarcie robi klucz z [`Opener`]: w komórce [`CellOpener`], czyli para HPKE i
+//! `aura_chain_sdk::secrets::open_in_cell` z SDK aury, w testach atrapa.
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -22,7 +22,9 @@ use zeroize::Zeroizing;
 
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::cell::report_data::Service;
-use aura_chain_sdk::secrets::SenderKey;
+use aura_chain_sdk::secrets::{
+    self, HpkeSecret, OpenError, Refused, SenderKey, SystemRandom, open_in_cell,
+};
 
 use crate::link::Ready;
 
@@ -81,8 +83,24 @@ impl fmt::Debug for Opened {
 
 /// Pakiet, który się nie otwiera; nazwa idzie w odpowiedzi `/secrets`, bez treści.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[error("the package does not open: {0}")]
-pub struct OpenRefusal(pub &'static str);
+pub enum OpenRefusal {
+    /// Klucz oferty zostaje: pakiet go nie zużył (inny klucz, odbiorca, podpis…).
+    #[error("the package does not open: {0}")]
+    Kept(&'static str),
+    /// Klucz oferty otworzył pakiet i przepadł, ale treść nie jest kluczem stanu: [`Offers`]
+    /// zapomina klucz, którego nie ma już czym otworzyć.
+    #[error("the package opens, but it is not a state key: {0}")]
+    Spent(&'static str),
+}
+
+impl OpenRefusal {
+    /// Nazwa odmowy w odpowiedzi `/secrets`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Kept(name) | Self::Spent(name) => name,
+        }
+    }
+}
 
 /// Klucz HPKE oferty. Jego `Debug` nie pokazuje klucza prywatnego (`Offers` i tak go nie woła).
 pub trait OfferKey: Send + Sync + fmt::Debug {
@@ -92,7 +110,7 @@ pub trait OfferKey: Send + Sync + fmt::Debug {
     fn open(&self, package: &[u8], recipient: &Recipient) -> Result<Opened, OpenRefusal>;
 }
 
-/// Brak klucza oferty: losowość zawiodła.
+/// Brak klucza oferty dla generacji łącza, o którą pyta raport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("no offer key: {0}")]
 pub struct NoKey(pub &'static str);
@@ -100,7 +118,83 @@ pub struct NoKey(pub &'static str);
 /// Źródło kluczy ofert.
 pub trait Opener: Send + Sync + fmt::Debug {
     /// Nowy klucz z bezpiecznej losowości.
-    fn generate(&self) -> Result<Box<dyn OfferKey>, NoKey>;
+    fn generate(&self) -> Box<dyn OfferKey>;
+}
+
+/// Klucze ofert komórki: pary HPKE z losowości systemu, które otwierają pakiet funkcją
+/// [`open_in_cell`] SDK aury.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CellOpener;
+
+impl Opener for CellOpener {
+    fn generate(&self) -> Box<dyn OfferKey> {
+        let secret = HpkeSecret::generate(&mut SystemRandom);
+        Box::new(CellKey {
+            public: *secret.public(),
+            secret: Mutex::new(Some(secret)),
+        })
+    }
+}
+
+/// Para HPKE jednej oferty. [`open_in_cell`] zabiera klucz prywatny i oddaje go tylko z odmową,
+/// więc po otwarciu klucza już nie ma. `Debug` pokazuje sam klucz publiczny.
+pub struct CellKey {
+    public: [u8; 32],
+    secret: Mutex<Option<HpkeSecret>>,
+}
+
+impl fmt::Debug for CellKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CellKey")
+            .field("public", &self.public)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OfferKey for CellKey {
+    fn public(&self) -> [u8; 32] {
+        self.public
+    }
+
+    fn open(&self, package: &[u8], recipient: &Recipient) -> Result<Opened, OpenRefusal> {
+        let mut slot = self
+            .secret
+            .lock()
+            .expect("the offer key lock is not poisoned");
+        let secret = slot.take().ok_or(OpenRefusal::Kept("no_offer"))?;
+        let for_cell = secrets::Recipient {
+            lease: &recipient.lease,
+            service: &recipient.service,
+            epoch: recipient.epoch,
+            config: recipient.config_hash,
+            sender: recipient.sender,
+        };
+        match open_in_cell(package, &for_cell, secret) {
+            Ok(delivered) => {
+                let key = delivered
+                    .into_state_key()
+                    .map_err(|_| OpenRefusal::Spent("not_a_state_key"))?;
+                Ok(Opened {
+                    key: key.key,
+                    issued_at: key.terms.issued_at,
+                    min_height: key.terms.min_height,
+                })
+            }
+            Err(Refused { error, hpke }) => {
+                *slot = Some(hpke);
+                Err(OpenRefusal::Kept(match error {
+                    OpenError::Envelope(_) => "format",
+                    OpenError::Epoch { .. } => "epoch",
+                    OpenError::Sender => "sender",
+                    OpenError::Signature => "signature",
+                    OpenError::Recipient(_) => "recipient",
+                    OpenError::Decrypt => "decrypt",
+                    OpenError::Content => "content",
+                }))
+            }
+        }
+    }
 }
 
 struct Offer {
@@ -164,7 +258,7 @@ impl Offers {
         let offer = Offer {
             generation,
             made: now,
-            key: Arc::from(self.opener.generate()?),
+            key: Arc::from(self.opener.generate()),
         };
         let answer = (offer.key.public(), offer.left(now));
         keys.push(offer);
@@ -185,7 +279,7 @@ impl Offers {
     ) -> Result<(Opened, [u8; 32]), OpenRefusal> {
         let mut keys = self.keys.lock().expect("the offers lock is not poisoned");
         prune(&mut keys, generation, now);
-        let mut refusal = OpenRefusal("no_offer");
+        let mut refusal = OpenRefusal::Kept("no_offer");
         for index in (0..keys.len()).rev() {
             if keys[index].generation != generation {
                 continue;
@@ -196,7 +290,11 @@ impl Offers {
                     keys.remove(index);
                     return Ok((opened, public));
                 }
-                Err(error) => refusal = error,
+                Err(spent @ OpenRefusal::Spent(_)) => {
+                    keys.remove(index);
+                    return Err(spent);
+                }
+                Err(kept) => refusal = kept,
             }
         }
         Err(refusal)
@@ -216,6 +314,7 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
     use super::*;
+    use aura_chain_sdk::secrets::STATE_KEY_SECRET;
 
     /// Atrapa klucza: pakiet to `klucz publiczny ‖ klucz stanu ‖ u64 czas ‖ u64 wysokość`,
     /// otwiera się tylko dla swojego klucza i odbiorcy z usługą `mania/echo`.
@@ -228,12 +327,14 @@ pub(crate) mod tests {
         }
 
         fn open(&self, package: &[u8], recipient: &Recipient) -> Result<Opened, OpenRefusal> {
-            let package: &[u8; 80] = package.try_into().map_err(|_| OpenRefusal("format"))?;
+            let package: &[u8; 80] = package
+                .try_into()
+                .map_err(|_| OpenRefusal::Kept("format"))?;
             if package[..32] != self.0 {
-                return Err(OpenRefusal("decrypt"));
+                return Err(OpenRefusal::Kept("decrypt"));
             }
             if recipient.service.as_str() != "mania/echo" {
-                return Err(OpenRefusal("recipient"));
+                return Err(OpenRefusal::Kept("recipient"));
             }
             let mut key = Box::new(Zeroizing::new([0; 32]));
             key.copy_from_slice(&package[32..64]);
@@ -250,10 +351,8 @@ pub(crate) mod tests {
     pub(crate) struct FakeOpener(AtomicU8);
 
     impl Opener for FakeOpener {
-        fn generate(&self) -> Result<Box<dyn OfferKey>, NoKey> {
-            Ok(Box::new(FakeKey(
-                [self.0.fetch_add(1, Ordering::SeqCst) + 1; 32],
-            )))
+        fn generate(&self) -> Box<dyn OfferKey> {
+            Box::new(FakeKey([self.0.fetch_add(1, Ordering::SeqCst) + 1; 32]))
         }
     }
 
@@ -325,14 +424,14 @@ pub(crate) mod tests {
         );
         assert!(matches!(
             offers.open(1, &sealed, &recipient(), late),
-            Err(OpenRefusal("decrypt"))
+            Err(OpenRefusal::Kept("decrypt"))
         ));
 
         // Drugi kończy się po swoim czasie.
         let sealed = package(second, [0x5e; 32], 7, 9);
         assert!(matches!(
             offers.open(1, &sealed, &recipient(), late + OFFER_LIFETIME),
-            Err(OpenRefusal("no_offer"))
+            Err(OpenRefusal::Kept("no_offer"))
         ));
     }
 
@@ -346,20 +445,20 @@ pub(crate) mod tests {
         let sealed = package(first, [0x5e; 32], 7, 9);
         assert!(matches!(
             offers.open(2, &sealed, &recipient(), now),
-            Err(OpenRefusal("no_offer"))
+            Err(OpenRefusal::Kept("no_offer"))
         ));
         let (second, _) = offers.for_quote(2, now).unwrap();
         assert_ne!(second, first);
         assert!(matches!(
             offers.open(2, &sealed, &recipient(), now),
-            Err(OpenRefusal("decrypt"))
+            Err(OpenRefusal::Kept("decrypt"))
         ));
 
         offers.forget_except(None);
         let sealed = package(second, [0x5e; 32], 7, 9);
         assert!(matches!(
             offers.open(2, &sealed, &recipient(), now),
-            Err(OpenRefusal("no_offer"))
+            Err(OpenRefusal::Kept("no_offer"))
         ));
     }
 
@@ -377,7 +476,7 @@ pub(crate) mod tests {
         let sealed = package(newer, [0x5e; 32], 7, 9);
         assert!(matches!(
             offers.open(1, &sealed, &recipient(), now),
-            Err(OpenRefusal("no_offer"))
+            Err(OpenRefusal::Kept("no_offer"))
         ));
         offers.forget_except(Some(2));
         assert!(offers.open(2, &sealed, &recipient(), now).is_ok());
@@ -396,14 +495,14 @@ pub(crate) mod tests {
                 [1; 32]
             }
             fn open(&self, _: &[u8], _: &Recipient) -> Result<Opened, OpenRefusal> {
-                Err(OpenRefusal("decrypt"))
+                Err(OpenRefusal::Kept("decrypt"))
             }
         }
         #[derive(Debug)]
         struct LeakyOpener;
         impl Opener for LeakyOpener {
-            fn generate(&self) -> Result<Box<dyn OfferKey>, NoKey> {
-                Ok(Box::new(Leaky { private: [0xab; 4] }))
+            fn generate(&self) -> Box<dyn OfferKey> {
+                Box::new(Leaky { private: [0xab; 4] })
             }
         }
         let offers = Offers::new(Arc::new(LeakyOpener));
@@ -429,7 +528,7 @@ pub(crate) mod tests {
         };
         assert!(matches!(
             offers.open(1, &sealed, &other, now),
-            Err(OpenRefusal("recipient"))
+            Err(OpenRefusal::Kept("recipient"))
         ));
         assert!(offers.open(1, &sealed, &recipient(), now).is_ok());
         let shown = format!(
@@ -441,5 +540,159 @@ pub(crate) mod tests {
             }
         );
         assert!(!shown.contains("94"), "{shown}");
+    }
+
+    /// Pakiet z sekretami `secrets` od nadawcy [`SENDER`] dla oferty z kluczem `public` komórki
+    /// najmu i usługi `service`, z raportem dev.
+    fn sealed(public: [u8; 32], service: &Service, secrets: &[(&str, &[u8])]) -> Vec<u8> {
+        use aura_chain_sdk::cell::quote::{DEV_MAGIC, Isolation, LOCALNET_CHAIN_ID, Quote};
+        use aura_chain_sdk::cell::report_data::secrets_data;
+        use aura_chain_sdk::secrets::{Cell, Offer, Secrets, ServiceBinding, Terms, seal_for_cell};
+        use base64::Engine as _;
+        use mirrorboards_chain_sdk::envelope::Suite;
+
+        let lease = recipient().lease;
+        let nonce = [3; 64];
+        let data = secrets_data(&lease, service, Suite::One, &public, &nonce);
+        let offer = Offer {
+            quote: Quote {
+                report: base64::engine::general_purpose::STANDARD
+                    .encode([&DEV_MAGIC[..], &data[..]].concat()),
+                cert_chain: String::new(),
+                tee_platform: "dev".to_owned(),
+                auxblob: String::new(),
+                tls_bound: false,
+            },
+            hpke_key: public,
+        };
+        let mut sealed_secrets = Secrets::new();
+        for (name, value) in secrets {
+            sealed_secrets
+                .insert(name, Zeroizing::new(value.to_vec()))
+                .unwrap();
+        }
+        let recipient = recipient();
+        seal_for_cell(
+            &Cell {
+                lease: &lease,
+                service,
+                isolation: Isolation::Tee,
+                chain_id: LOCALNET_CHAIN_ID,
+            },
+            &nonce,
+            &offer,
+            ServiceBinding::NotCheckedDevOrNone,
+            &Terms {
+                epoch: recipient.epoch,
+                issued_at: 7,
+                min_height: 9,
+                config: recipient.config_hash,
+            },
+            &sealed_secrets,
+            &ed25519_consensus::SigningKey::from(SENDER_SEED),
+            &mut SystemRandom,
+        )
+        .unwrap()
+    }
+
+    /// Ziarno klucza nadawcy pakietów z [`sealed`].
+    const SENDER_SEED: [u8; 32] = [9; 32];
+
+    fn cell_recipient() -> Recipient {
+        Recipient {
+            sender: SenderKey::from_bytes(
+                ed25519_consensus::SigningKey::from(SENDER_SEED)
+                    .verification_key()
+                    .to_bytes(),
+            )
+            .unwrap(),
+            ..recipient()
+        }
+    }
+
+    /// Klucz komórki otwiera prawdziwy pakiet z SDK raz i podaje jego klucz stanu i warunki.
+    #[test]
+    fn a_cell_key_opens_a_real_package_once() {
+        let offers = Offers::new(Arc::new(CellOpener));
+        let now = Instant::now();
+        let (public, _) = offers.for_quote(1, now).unwrap();
+        let package = sealed(public, &echo(), &[(STATE_KEY_SECRET, &[0x5e; 32])]);
+        let (opened, opened_with) = offers.open(1, &package, &cell_recipient(), now).unwrap();
+        assert_eq!(
+            (
+                **opened.key,
+                opened.issued_at,
+                opened.min_height,
+                opened_with
+            ),
+            ([0x5e; 32], 7, 9, public)
+        );
+        assert_eq!(
+            offers
+                .open(1, &package, &cell_recipient(), now)
+                .unwrap_err(),
+            OpenRefusal::Kept("no_offer")
+        );
+    }
+
+    /// Odmowa SDK oddaje klucz: pakiet dla innej usługi i pakiet od innego nadawcy go nie
+    /// zużywają, więc pakiet właściwy otwiera się potem tym samym kluczem.
+    #[test]
+    fn a_refused_real_package_keeps_the_cell_key() {
+        let offers = Offers::new(Arc::new(CellOpener));
+        let now = Instant::now();
+        let (public, _) = offers.for_quote(1, now).unwrap();
+        let state_key: &[(&str, &[u8])] = &[(STATE_KEY_SECRET, &[0x5e; 32])];
+        let other = sealed(public, &Service::parse("mania/other").unwrap(), state_key);
+        assert_eq!(
+            offers.open(1, &other, &cell_recipient(), now).unwrap_err(),
+            OpenRefusal::Kept("recipient")
+        );
+        let package = sealed(public, &echo(), state_key);
+        assert_eq!(
+            offers.open(1, &package, &recipient(), now).unwrap_err(),
+            OpenRefusal::Kept("sender")
+        );
+        assert_eq!(
+            offers
+                .open(1, &[0; 16], &cell_recipient(), now)
+                .unwrap_err(),
+            OpenRefusal::Kept("format")
+        );
+        assert!(offers.open(1, &package, &cell_recipient(), now).is_ok());
+    }
+
+    /// Pakiet, który się otwiera, ale nie niesie samego klucza stanu, zużywa klucz: oferty go
+    /// zapominają, a następny raport dostaje nowy.
+    #[test]
+    fn a_real_package_without_a_state_key_spends_the_cell_key() {
+        let offers = Offers::new(Arc::new(CellOpener));
+        let now = Instant::now();
+        let (public, _) = offers.for_quote(1, now).unwrap();
+        let package = sealed(public, &echo(), &[("other", &[1; 32])]);
+        assert_eq!(
+            offers
+                .open(1, &package, &cell_recipient(), now)
+                .unwrap_err(),
+            OpenRefusal::Spent("not_a_state_key")
+        );
+        let state_key = sealed(public, &echo(), &[(STATE_KEY_SECRET, &[0x5e; 32])]);
+        assert_eq!(
+            offers
+                .open(1, &state_key, &cell_recipient(), now)
+                .unwrap_err(),
+            OpenRefusal::Kept("no_offer")
+        );
+        let (next, _) = offers.for_quote(1, now).unwrap();
+        assert_ne!(next, public);
+    }
+
+    /// `Debug` klucza komórki pokazuje sam klucz publiczny.
+    #[test]
+    fn a_cell_key_shows_only_its_public_key() {
+        let key = CellOpener.generate();
+        let shown = format!("{key:?}");
+        assert!(shown.starts_with("CellKey { public: "), "{shown}");
+        assert!(!shown.contains("secret"), "{shown}");
     }
 }

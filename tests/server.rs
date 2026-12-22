@@ -21,7 +21,7 @@ use aura_cell::link::{
     self, Deliver, GuardStage, MAX_FRAME, Outcome, Ready, RefusalCode, ToGuard, ToServe,
 };
 use aura_cell::report::{Configfs, Reporter, Tsm};
-use aura_cell::secrets::{NoKey, OFFER_LIFETIME, OfferKey, OpenRefusal, Opened, Opener, Recipient};
+use aura_cell::secrets::{OFFER_LIFETIME, OfferKey, OpenRefusal, Opened, Opener, Recipient};
 use aura_cell::server::{Cell, Limits, listen, serve};
 use aura_cell::source::PodAddresses;
 use aura_chain_sdk::cell::lease::Lease;
@@ -110,12 +110,14 @@ impl OfferKey for FakeKey {
     }
 
     fn open(&self, package: &[u8], recipient: &Recipient) -> Result<Opened, OpenRefusal> {
-        let package: &[u8; 80] = package.try_into().map_err(|_| OpenRefusal("format"))?;
+        let package: &[u8; 80] = package
+            .try_into()
+            .map_err(|_| OpenRefusal::Kept("format"))?;
         if package[..32] != self.0 {
-            return Err(OpenRefusal("decrypt"));
+            return Err(OpenRefusal::Kept("decrypt"));
         }
         if recipient.service.as_str() != SERVICE {
-            return Err(OpenRefusal("recipient"));
+            return Err(OpenRefusal::Kept("recipient"));
         }
         let mut key = Box::new(Zeroizing::new([0; 32]));
         key.copy_from_slice(&package[32..64]);
@@ -132,9 +134,9 @@ impl OfferKey for FakeKey {
 struct FakeOpener(std::sync::atomic::AtomicU8);
 
 impl Opener for FakeOpener {
-    fn generate(&self) -> Result<Box<dyn OfferKey>, NoKey> {
+    fn generate(&self) -> Box<dyn OfferKey> {
         let next = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        Ok(Box::new(FakeKey([next; 32])))
+        Box::new(FakeKey([next; 32]))
     }
 }
 

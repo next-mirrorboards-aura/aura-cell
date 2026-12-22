@@ -554,7 +554,7 @@ async fn secrets(
             Ok(opened) => opened,
             Err(refusal) => {
                 tracing::info!(%refusal, "a package refused");
-                return refused(StatusCode::UNPROCESSABLE_ENTITY, refusal.0, "");
+                return refused(StatusCode::UNPROCESSABLE_ENTITY, refusal.name(), "");
             }
         };
 

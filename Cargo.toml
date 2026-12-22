@@ -56,6 +56,7 @@ rustix = { version = "1.1", features = ["mount", "net", "stdio"] }
 
 # Klient testów czyta SPKI certyfikatu serwera (rustls-webpki), żeby przypiąć klucz związany raportem.
 [dev-dependencies]
+ed25519-consensus = { version = "2", default-features = false }
 hyper = { version = "1", features = ["client", "http1"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["alloc"] }
 rustix = { version = "1.1", features = ["net", "process"] }
