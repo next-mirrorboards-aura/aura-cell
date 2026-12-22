@@ -8,7 +8,9 @@
 # źródła są checkoutami). Z CARGO_HOME pobiera bez sieci, z jego rejestru (registry/index
 # i registry/cache tylko do odczytu); bez niego z crates.io. Repozytorium i źródła są w kontenerze
 # tylko do odczytu (drzewo budowy składa image/tree.sh), a pobrane źródła wracają na standardowe
-# wyjście jako tar, więc pliki na tym komputerze należą do tego, kto woła.
+# wyjście jako tar, więc pliki na tym komputerze należą do tego, kto woła. Każdy może je czytać
+# (niektóre paczki crates.io, np. fnv, mają pliki tylko dla właściciela), bo image/build.sh idzie
+# jako dowolny użytkownik (AURA_CELL_BUILD_USER).
 set -eu
 
 if [ $# -ne 2 ]; then
@@ -42,6 +44,7 @@ trap 'rm -f "$archive"' EXIT
 docker run "$@" "$builder" sh -c "at=\$(sh /cell/image/tree.sh /sources /cell /tmp/tree) &&
 	cd \"/tmp/tree/\$at\" &&
 	cargo vendor --locked $offline --versioned-dirs --quiet /tmp/vendor >/dev/null &&
+	chmod -R a+rX /tmp/vendor &&
 	tar -C /tmp/vendor -cf - ." > "$archive"
 
 mkdir -p "$vendor"
