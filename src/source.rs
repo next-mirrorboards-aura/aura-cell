@@ -236,6 +236,9 @@ mod tests {
             ("2001:db8::5", "fe80::1"),
             ("fd00::5", "2001:db8::5"),
             ("169.254.1.1", "10.0.0.5"),
+            // Połączenie spoza poda na pętlę zwrotną albo adres łącza poda to i tak droga z poda.
+            ("10.1.0.7", "127.0.0.1"),
+            ("2001:db8:9::7", "fe80::1"),
             // Adres poda, którego `serve` nie zna, na niego samego.
             ("10.0.0.9", "10.0.0.9"),
         ] {
@@ -284,6 +287,7 @@ mod tests {
             "Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 0.0.0.0\n        /0 universe UNICAST\n\
              \x20    +-- 10.0.0.0/24 2 0 2\n        |-- 10.0.0.0\n           /24 link UNICAST\n\
              \x20       |-- 10.0.0.5\n           /32 host LOCAL\n\
+             \x20       |-- 10.0.0.9\n           /32 host UNICAST\n\
              Local:\n  +-- 127.0.0.0/8 2 0 2\n     |-- 127.0.0.1\n        /32 host LOCAL\n",
         )
         .unwrap();
