@@ -327,6 +327,7 @@ mod tests {
     /// komórki, a strażnik nie widzi ustawień `serve` (M1 przeglądu planu S4).
     #[test]
     fn each_child_gets_only_its_own_variables() {
+        const DIGEST: &str = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
         use std::os::unix::ffi::OsStringExt as _;
 
         let mut supervisor = pairs(&[
@@ -336,8 +337,8 @@ mod tests {
             ("AURA_CELL_PORT", "0"),
             ("AURA_CELL_GUARD_PORT", "0"),
             ("AURA_CELL_PROBE_PORT", "0"),
-            ("AURA_GUARD_WORKLOAD_DIGEST", "5e"),
-            ("AURA_GUARD_UPSTREAM", "{}"),
+            ("AURA_GUARD_WORKLOAD_DIGEST", DIGEST),
+            ("AURA_GUARD_UPSTREAM", "127.0.0.1:8091"),
             ("KOREA_SERVER_LOG", "info"),
             ("KOREA_CALLER_GUARD_TOKEN_FILE", "/run/token"),
             ("KOREA_OTHER", "x"),
@@ -364,8 +365,8 @@ mod tests {
             pairs(&[
                 ("AURA_CELL_LEASE", "lease"),
                 ("AURA_CELL_MANIFEST_SERVICE", "echo"),
-                ("AURA_GUARD_WORKLOAD_DIGEST", "5e"),
-                ("AURA_GUARD_UPSTREAM", "{}"),
+                ("AURA_GUARD_WORKLOAD_DIGEST", DIGEST),
+                ("AURA_GUARD_UPSTREAM", "127.0.0.1:8091"),
                 ("KOREA_SERVER_LOG", "info"),
                 ("KOREA_CALLER_GUARD_TOKEN_FILE", "/run/token"),
             ])

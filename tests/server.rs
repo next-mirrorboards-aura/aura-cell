@@ -238,6 +238,21 @@ impl GuardDirectories {
     }
 }
 
+/// Pełna koperta strażnika testów ma każdą wartość w jej jedynym zapisie
+/// (`cell::guard_envelope::check_values` z SDK, którym sprawdza ją strażnik przy starcie):
+/// inaczej testy z prawdziwym strażnikiem sprawdzałyby odmowę zapisu, nie to, co mówią.
+#[test]
+fn the_envelope_of_the_guard_of_the_tests_is_in_its_one_form() {
+    let directories = GuardDirectories::new();
+    let variables = directories.variables();
+    aura_chain_sdk::cell::guard_envelope::check_values(
+        variables
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    )
+    .unwrap();
+}
+
 /// Atrapa strażnika na końcu łącza `end`: wypycha `states` po kolei (każdy następny po dostawie)
 /// i na każdą dostawę odpowiada `answer`; dostawy idą do `taken`.
 struct FakeGuard {
