@@ -50,15 +50,18 @@ pub enum NotReady {
     OtherLease,
     #[error("the guard holds no state key")]
     NoStateKey,
+    #[error("the binding of the service does not point to this guard")]
+    Unbound,
 }
 
 impl NotReady {
     /// Każdy powód.
-    pub const ALL: [NotReady; 4] = [
+    pub const ALL: [NotReady; 5] = [
         NotReady::NoGuard,
         NotReady::NoState,
         NotReady::OtherLease,
         NotReady::NoStateKey,
+        NotReady::Unbound,
     ];
 
     /// Powód z jego zdania; inne zdanie to `None`.

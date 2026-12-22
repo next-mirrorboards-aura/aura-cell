@@ -413,6 +413,31 @@ pub(crate) mod tests {
         assert_eq!(ours, theirs);
     }
 
+    /// Stany strażnika w `/info` to stany z kontraktu dostawy w SDK, które brama podaje nadawcy
+    /// (`CellEvent.guard`).
+    #[test]
+    fn the_stages_of_the_guard_are_those_of_the_contract_of_a_delivery() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../aura-chain-sdk/testdata/cell/delivery.json"
+        );
+        let contract: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut ours: Vec<&str> = crate::link::GuardStage::ALL
+            .iter()
+            .map(|stage| stage.name())
+            .collect();
+        ours.sort_unstable();
+        let mut theirs: Vec<&str> = contract["guard_stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|stage| stage.as_str().unwrap())
+            .collect();
+        theirs.sort_unstable();
+        assert_eq!(ours, theirs);
+    }
+
     /// Atrapa klucza: pakiet to `klucz publiczny ‖ klucz stanu ‖ u64 czas ‖ u64 wysokość`,
     /// otwiera się tylko dla swojego klucza i odbiorcy z usługą `mania/echo`.
     #[derive(Debug)]
@@ -639,12 +664,36 @@ pub(crate) mod tests {
         assert!(!shown.contains("94"), "{shown}");
     }
 
+    /// Wiązanie usługi na najem `lease`, usługę manifestu `echo` i skrót konfiguracji `config`, jak je
+    /// zapisuje łańcuch, bez dowodu (localnet), podpisane bieżącym kluczem tożsamości.
+    fn serving_echo(
+        lease: &aura_chain_sdk::cell::lease::Lease,
+        config: [u8; 32],
+    ) -> aura_chain_sdk::binding::Serving {
+        use buffa::Message as _;
+
+        let entry = aura_chain_sdk::proto::aura::catalog::v1::Binding {
+            lease: lease.to_string(),
+            manifest_service: "echo".to_owned(),
+            guard_config_hash: config.to_vec(),
+            sequence: 1,
+            mirrorboards_chain_id: "mirrorboards-localnet".to_owned(),
+            key: vec![2; 33],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        aura_chain_sdk::binding::unproven(1, &entry)
+            .unwrap()
+            .serving("mirrorboards-localnet", &[2; 33])
+            .unwrap()
+    }
+
     /// Pakiet z sekretami `secrets` od nadawcy [`SENDER`] dla oferty z kluczem `public` komórki
     /// najmu i usługi `service`, z raportem dev.
     fn sealed(public: [u8; 32], service: &Service, secrets: &[(&str, &[u8])]) -> Vec<u8> {
         use aura_chain_sdk::cell::quote::{DEV_MAGIC, Isolation, LOCALNET_CHAIN_ID, Quote};
         use aura_chain_sdk::cell::report_data::secrets_data;
-        use aura_chain_sdk::secrets::{Cell, Offer, Secrets, ServiceBinding, Terms, seal_for_cell};
+        use aura_chain_sdk::secrets::{Cell, Offer, Secrets, Terms, seal_for_cell};
         use base64::Engine as _;
         use mirrorboards_chain_sdk::envelope::Suite;
 
@@ -676,9 +725,10 @@ pub(crate) mod tests {
                 isolation: Isolation::Tee,
                 chain_id: LOCALNET_CHAIN_ID,
             },
+            &aura_chain_sdk::binding::ManifestService::parse("echo").unwrap(),
+            &serving_echo(&lease, recipient.config_hash),
             &nonce,
             &offer,
-            ServiceBinding::NotCheckedDevOrNone,
             &Terms {
                 epoch: recipient.epoch,
                 issued_at: 7,

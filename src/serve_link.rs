@@ -96,6 +96,7 @@ impl ServeLink {
             Stage::AwaitingSecrets => GuardStage::AwaitingSecrets,
             Stage::Starting { .. } => GuardStage::Starting,
             Stage::Serving { .. } => GuardStage::Serving,
+            Stage::Unbound { .. } => GuardStage::Unbound,
             Stage::Refusing { .. } => GuardStage::Refusing,
         };
         Ready {

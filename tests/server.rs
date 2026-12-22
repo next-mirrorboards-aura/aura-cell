@@ -1208,7 +1208,7 @@ impl RealGuard {
     fn package(&self, quote: &Value, key: [u8; 32]) -> Vec<u8> {
         use aura_chain_sdk::cell::quote::{Isolation, LOCALNET_CHAIN_ID, Quote};
         use aura_chain_sdk::secrets::{
-            self, Offer, STATE_KEY_SECRET, Secrets, ServiceBinding, SystemRandom, Terms,
+            self, Offer, STATE_KEY_SECRET, Secrets, SystemRandom, Terms,
         };
 
         let text = |name: &str| quote[name].as_str().unwrap().to_owned();
@@ -1237,9 +1237,10 @@ impl RealGuard {
                 isolation: Isolation::Tee,
                 chain_id: LOCALNET_CHAIN_ID,
             },
+            &aura_chain_sdk::binding::ManifestService::parse("echo").unwrap(),
+            &serving_echo(&lease(), self.addressee.config),
             &nonce(),
             &offer,
-            ServiceBinding::NotCheckedDevOrNone,
             &Terms {
                 epoch: self.addressee.epoch,
                 issued_at: now,
@@ -1423,20 +1424,62 @@ async fn a_silent_guard_leaves_the_outcome_unknown() {
     cell.stop().await;
 }
 
-/// Gotowość (H1): każdy stan strażnika poza oczekiwaniem na klucz, tylko strażnik tego najmu.
+/// Wiązanie usługi na najem `lease`, usługę manifestu `echo` i skrót konfiguracji `config`, jak je
+/// zapisuje łańcuch, bez dowodu (localnet), podpisane bieżącym kluczem tożsamości.
+fn serving_echo(
+    lease: &aura_chain_sdk::cell::lease::Lease,
+    config: [u8; 32],
+) -> aura_chain_sdk::binding::Serving {
+    use buffa::Message as _;
+
+    let entry = aura_chain_sdk::proto::aura::catalog::v1::Binding {
+        lease: lease.to_string(),
+        manifest_service: "echo".to_owned(),
+        guard_config_hash: config.to_vec(),
+        sequence: 1,
+        mirrorboards_chain_id: "mirrorboards-localnet".to_owned(),
+        key: vec![2; 33],
+        ..Default::default()
+    }
+    .encode_to_vec();
+    aura_chain_sdk::binding::unproven(1, &entry)
+        .unwrap()
+        .serving("mirrorboards-localnet", &[2; 33])
+        .unwrap()
+}
+
+/// Gotowość (H1): każdy stan strażnika poza oczekiwaniem na klucz i poza wiązaniem usługi, które
+/// wskazuje inny najem (FW-316), tylko strażnik tego najmu; `/info` podaje sam stan.
 #[tokio::test]
-async fn the_cell_is_ready_once_its_guard_holds_a_state_key() {
+async fn the_cell_is_ready_once_its_guard_holds_a_state_key_and_serves_its_binding() {
     let cell = Running::for_secrets().await;
-    for (generation, stage, status) in [
-        (1, GuardStage::AwaitingSecrets, 503),
-        (2, GuardStage::Starting, 200),
-        (3, GuardStage::Serving, 200),
-        (4, GuardStage::Refusing, 200),
+    for (generation, stage, status, text) in [
+        (
+            1,
+            GuardStage::AwaitingSecrets,
+            503,
+            "the guard holds no state key",
+        ),
+        (2, GuardStage::Starting, 200, "ok"),
+        (3, GuardStage::Serving, 200, "ok"),
+        (
+            4,
+            GuardStage::Unbound,
+            503,
+            "the binding of the service does not point to this guard",
+        ),
+        (5, GuardStage::Refusing, 200, "ok"),
     ] {
         let _guard = link_guard(&cell, generation, vec![ready(stage)], |_| None).await;
+        let readyz = call(cell.address, "GET", "/readyz", b"").await;
         assert_eq!(
-            call(cell.address, "GET", "/readyz", b"").await.status,
-            status,
+            (readyz.status, readyz.text().as_str()),
+            (status, text),
+            "{stage:?}"
+        );
+        assert_eq!(
+            call(cell.address, "GET", "/info", b"").await.json()["guard"],
+            json!({ "generation": generation, "stage": stage.name() }),
             "{stage:?}"
         );
     }

@@ -185,17 +185,29 @@ pub enum GuardStage {
     Starting,
     /// Obsługuje.
     Serving,
+    /// Ma klucz, ale wiązanie usługi nie wskazuje tego strażnika (FW-316): nie obsługuje.
+    Unbound,
     /// Odmawia wszystkiego do końca procesu.
     Refusing,
 }
 
 impl GuardStage {
+    /// Każdy stan.
+    pub const ALL: [GuardStage; 5] = [
+        GuardStage::AwaitingSecrets,
+        GuardStage::Starting,
+        GuardStage::Serving,
+        GuardStage::Unbound,
+        GuardStage::Refusing,
+    ];
+
     /// Nazwa stanu w `/info`.
     pub fn name(self) -> &'static str {
         match self {
             Self::AwaitingSecrets => "awaiting_secrets",
             Self::Starting => "starting",
             Self::Serving => "serving",
+            Self::Unbound => "unbound",
             Self::Refusing => "refusing",
         }
     }
@@ -206,6 +218,7 @@ impl GuardStage {
             Self::Starting => 1,
             Self::Serving => 2,
             Self::Refusing => 3,
+            Self::Unbound => 4,
         }
     }
 
@@ -215,6 +228,7 @@ impl GuardStage {
             1 => Some(Self::Starting),
             2 => Some(Self::Serving),
             3 => Some(Self::Refusing),
+            4 => Some(Self::Unbound),
             _ => None,
         }
     }
@@ -601,12 +615,7 @@ mod tests {
         for frame in frames {
             assert_eq!(decode_to_serve(&encode_to_serve(&frame)).unwrap(), frame);
         }
-        for stage in [
-            GuardStage::AwaitingSecrets,
-            GuardStage::Starting,
-            GuardStage::Serving,
-            GuardStage::Refusing,
-        ] {
+        for stage in GuardStage::ALL {
             let frame = ToServe::Ready(Box::new(Ready { stage, ..ready() }));
             assert_eq!(decode_to_serve(&encode_to_serve(&frame)).unwrap(), frame);
         }
@@ -704,7 +713,7 @@ mod tests {
             Err(LinkError::Malformed(_))
         ));
         assert!(matches!(
-            decode_to_serve(&with(&ready, 2, 4)),
+            decode_to_serve(&with(&ready, 2, 5)),
             Err(LinkError::Malformed(_))
         ));
         // Tekst odmowy spoza UTF-8 i dłuższy niż limit.

@@ -79,13 +79,15 @@ impl Inbox {
         Ok((linked.generation, ready.clone()))
     }
 
-    /// Czy strażnik tej komórki ma klucz stanu (H1 przeglądu planu S4): każdy stan po
-    /// [`GuardStage::AwaitingSecrets`]; bez niego powód.
+    /// Czy strażnik tej komórki ma klucz stanu (H1 przeglądu planu S4) i wiązanie usługi wskazuje
+    /// jego (FW-316): każdy stan po [`GuardStage::AwaitingSecrets`] poza [`GuardStage::Unbound`];
+    /// inaczej powód.
     pub fn readiness(&self, lease: &Lease) -> Result<(), NotReady> {
         match self.ready(lease) {
             Ok((_, ready)) if ready.stage == GuardStage::AwaitingSecrets => {
                 Err(NotReady::NoStateKey)
             }
+            Ok((_, ready)) if ready.stage == GuardStage::Unbound => Err(NotReady::Unbound),
             Ok(_) => Ok(()),
             Err(why) => Err(why.into()),
         }
