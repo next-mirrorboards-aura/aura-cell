@@ -6,6 +6,8 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -35,6 +37,7 @@ use aura_chain_sdk::secrets::SenderKey;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
+use common::SERVICE;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use mirrorboards_chain_sdk::envelope::Suite;
@@ -147,16 +150,10 @@ impl Opener for FakeOpener {
     }
 }
 
-/// Usługa strażnika w testach.
-const SERVICE: &str = "mania/echo";
-
-/// Klucz nadawcy sekretów strażników testów: klucz publiczny ziarna [`SENDER_SEED`].
-const SENDER: &str = "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618";
-
-/// Ziarno klucza podpisu nadawcy [`SENDER`].
+/// Ziarno klucza podpisu nadawcy [`common::SENDER`].
 const SENDER_SEED: [u8; 32] = [9; 32];
 
-/// Klucz nadawcy w testach: [`SENDER`].
+/// Klucz nadawcy w testach: [`common::SENDER`].
 fn sender() -> SenderKey {
     SenderKey::from_bytes(
         ed25519_consensus::SigningKey::from(SENDER_SEED)
@@ -206,51 +203,14 @@ impl GuardDirectories {
         }
     }
 
-    /// Pełna konfiguracja strażnika poza najmem: węzły, których strażnik bez klucza stanu nie pyta,
-    /// usługa [`SERVICE`], nadawca [`SENDER`] i usługa manifestu, którą podaje provider.
+    /// Pełna konfiguracja strażnika poza najmem: koperta [`common::guard_variables`] i usługa
+    /// manifestu, którą podaje provider.
     fn variables(&self) -> Vec<(String, String)> {
-        let path = |path: &Path| path.to_str().unwrap().to_owned();
-        [
-            ("AURA_CELL_MANIFEST_SERVICE", "echo".to_owned()),
-            ("AURA_GUARD_AURA", "127.0.0.1:9".to_owned()),
-            ("AURA_GUARD_AURA_RPC", "127.0.0.1:9".to_owned()),
-            ("AURA_GUARD_CHECKPOINT_HEIGHT", "3".to_owned()),
-            ("AURA_GUARD_CHECKPOINT_HASH", "01".repeat(32)),
-            ("AURA_GUARD_CHAIN", "127.0.0.1:9".to_owned()),
-            ("AURA_GUARD_CHAIN_ID", "mirrorboards-test".to_owned()),
-            ("AURA_GUARD_INSTALLATION", "aura-test".to_owned()),
-            ("AURA_GUARD_UPSTREAM", "127.0.0.1:9".to_owned()),
-            ("AURA_GUARD_WORKLOAD_DIGEST", "5e".repeat(32)),
-            ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo".to_owned()),
-            ("AURA_GUARD_CATALOG_VERSION", "1".to_owned()),
-            ("AURA_GUARD_SERVICE_IDENTITY", SERVICE.to_owned()),
-            ("AURA_GUARD_STATE", path(self.state.path())),
-            ("AURA_GUARD_SENDER", SENDER.to_owned()),
-            ("AURA_GUARD_EPOCH", "1".to_owned()),
-            (
-                "KOREA_CALLER_GUARD_TOKEN_FILE",
-                path(&self.tokens.path().join("token")),
-            ),
-        ]
-        .into_iter()
-        .map(|(name, value)| (name.to_owned(), value))
-        .collect()
-    }
-}
-
-/// Pełna koperta strażnika testów ma każdą wartość w jej jedynym zapisie
-/// (`cell::guard_envelope::check_values` z SDK, którym sprawdza ją strażnik przy starcie):
-/// inaczej testy z prawdziwym strażnikiem sprawdzałyby odmowę zapisu, nie to, co mówią.
-#[test]
-fn the_envelope_of_the_guard_of_the_tests_is_in_its_one_form() {
-    let directories = GuardDirectories::new();
-    let variables = directories.variables();
-    aura_chain_sdk::cell::guard_envelope::check_values(
+        let mut variables =
+            common::guard_variables(self.state.path(), &self.tokens.path().join("token"));
+        variables.push(("AURA_CELL_MANIFEST_SERVICE".to_owned(), "echo".to_owned()));
         variables
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str())),
-    )
-    .unwrap();
+    }
 }
 
 /// Atrapa strażnika na końcu łącza `end`: wypycha `states` po kolei (każdy następny po dostawie)
@@ -1433,7 +1393,7 @@ impl RealGuard {
         }
     }
 
-    /// Pakiet z kluczem stanu [`STATE_KEY`] od nadawcy [`SENDER`] dla oferty `quote` z kluczem
+    /// Pakiet z kluczem stanu [`STATE_KEY`] od nadawcy [`common::SENDER`] dla oferty `quote` z kluczem
     /// `key`, na żądanie z [`nonce`], dla tego strażnika.
     fn package(&self, quote: &Value, key: [u8; 32]) -> Vec<u8> {
         use aura_chain_sdk::cell::quote::{Isolation, LOCALNET_CHAIN_ID, Quote};
