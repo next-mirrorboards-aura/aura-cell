@@ -604,13 +604,26 @@ pub(crate) mod tests {
         assert!(offers.open(2, &sealed, &recipient(), now).is_ok());
     }
 
-    /// L-4 przeglądu kodu S4: `Debug` ofert nie woła `Debug` klucza.
+    /// L-4 przeglądu kodu S4: `Debug` ofert nie woła `Debug` klucza. Klucz prywatny atrapy ma
+    /// 32 różne bajty, więc żaden jego zapis (to, co wypisałby `Debug` klucza, lista bajtów, hex,
+    /// base64) nie trafi się przypadkiem w innych polach, np. w liczbach chwili `made`.
     #[test]
     fn the_offers_do_not_show_their_keys() {
+        use base64::Engine as _;
+
+        const PRIVATE: [u8; 32] = {
+            let mut bytes = [0; 32];
+            let mut index = 0;
+            while index < 32 {
+                bytes[index] = 0xa0 + index as u8;
+                index += 1;
+            }
+            bytes
+        };
         #[derive(Debug)]
         struct Leaky {
             #[allow(dead_code)]
-            private: [u8; 4],
+            private: [u8; 32],
         }
         impl OfferKey for Leaky {
             fn public(&self) -> [u8; 32] {
@@ -624,17 +637,22 @@ pub(crate) mod tests {
         struct LeakyOpener;
         impl Opener for LeakyOpener {
             fn generate(&self) -> Box<dyn OfferKey> {
-                Box::new(Leaky { private: [0xab; 4] })
+                Box::new(Leaky { private: PRIVATE })
             }
         }
         let offers = Offers::new(Arc::new(LeakyOpener));
         offers.for_quote(1, Instant::now()).unwrap();
         let shown = format!("{offers:?}");
         assert!(shown.contains("generation: 1"), "{shown}");
-        assert!(
-            !shown.contains("private") && !shown.contains("171"),
-            "{shown}"
-        );
+        let hex: String = PRIVATE.iter().map(|byte| format!("{byte:02x}")).collect();
+        for leaked in [
+            format!("{:?}", Leaky { private: PRIVATE }),
+            format!("{PRIVATE:?}"),
+            hex,
+            base64::engine::general_purpose::STANDARD.encode(PRIVATE),
+        ] {
+            assert!(!shown.contains(&leaked), "{leaked} in {shown}");
+        }
     }
 
     /// Odmowa klucza przechodzi z nazwą, a klucz zostaje: pakiet nie do tego odbiorcy go nie zużywa.
