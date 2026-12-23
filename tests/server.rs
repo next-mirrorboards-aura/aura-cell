@@ -2483,9 +2483,10 @@ mod supervised {
                 "{what}: it held the ports or did not end\n{log}"
             );
             assert!(!status.success(), "{what}: {status:?}\n{log}");
+            // Numer błędu, nie jego tekst: tekst zależy od biblioteki C.
+            let in_use = format!("os error {}", rustix::io::Errno::ADDRINUSE.raw_os_error());
             assert!(
-                log.to_lowercase().contains("address already in use")
-                    || log.to_lowercase().contains("addrinuse"),
+                log.contains(&in_use),
                 "{what}: no word of the port in use\n{log}"
             );
             assert!(
