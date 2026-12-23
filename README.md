@@ -33,6 +33,7 @@ na sprawdzenie na sprzęcie (open.typ w aura-spec).
 | --- | --- |
 | `AURA_CELL_LEASE` | najem komórki, `owner/dseq/gseq/oseq/provider` (wymagany, niżej) |
 | `AURA_CELL_MANIFEST_SERVICE` | usługa manifestu poda; dostaje ją tylko strażnik, a bez niej się nie uruchamia |
+| `AURA_CELL_GUARD_MEMORY` | limit pamięci kontenera strażnika w bajtach; dostaje ją tylko strażnik, który liczy z niego swoje granice, a bez niej się nie uruchamia |
 | `AURA_CELL_DEV=1` | raport dev bez TEE: `DEV\0` i 64 bajty `report_data` (klasa `aura-dev-runc` localnetu) |
 | `AURA_CELL_MOUNT_CONFIGFS=1` | montaż configfs, gdy go nie ma (tylko z `CAP_SYS_ADMIN` od operatora) |
 
@@ -180,7 +181,8 @@ potem je zabija i kończy się. Jako PID 1 zbiera każde dziecko, które się sk
 Dziecko dostaje środowisko jawną listą, nic poza nią nie dziedziczy:
 - `serve`: każda zmienna `AURA_CELL_*` poza portami i `AURA_CELL_PORT` z portem związanym;
 - strażnik: każda zmienna z przedrostkiem `AURA_GUARD_`, `KOREA_SERVER_` albo `KOREA_CALLER_`,
-  `AURA_CELL_LEASE`, `AURA_CELL_MANIFEST_SERVICE` i `KOREA_SERVER_LISTEN=[::]:<port strażnika>`
+  `AURA_CELL_LEASE`, `AURA_CELL_MANIFEST_SERVICE`, `AURA_CELL_GUARD_MEMORY`
+  i `KOREA_SERVER_LISTEN=[::]:<port strażnika>`
   (adres programu za strażnikiem to `AURA_GUARD_UPSTREAM`, a skrót programu
   `AURA_GUARD_WORKLOAD_DIGEST`, oba z koperty). Ten adres ustawia tylko
   komórka (operator, który go poda, kończy start błędem), więc wchodzi do skrótu konfiguracji

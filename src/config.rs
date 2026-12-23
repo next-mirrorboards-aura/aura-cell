@@ -12,6 +12,8 @@
 //! - `AURA_CELL_MANIFEST_SERVICE`: usługa manifestu poda (etykieta
 //!   `akash.network/manifest-service`); komórka tylko podaje ją strażnikowi, który porównuje ją
 //!   z wiązaniem usługi (FW-316) i bez niej się nie uruchamia;
+//! - `AURA_CELL_GUARD_MEMORY`: limit pamięci kontenera strażnika w bajtach; komórka tylko podaje go
+//!   strażnikowi, który z niego liczy, ile trzyma naraz, i bez niego się nie uruchamia;
 //! - `AURA_CELL_PORT`: port komórki, domyślnie [`crate::PORT`]; czyta go tylko build bez
 //!   optymalizacji (`debug_assertions`), czyli testy, które uruchamiają nadzorcę obok siebie.
 //!   Mierzony obraz (`image/`, `--release`) zawsze słucha na [`crate::PORT`]: operator ani provider
@@ -165,8 +167,9 @@ pub fn serve_environment(
 }
 
 /// Środowisko strażnika ze środowiska nadzorcy `variables`: każda zmienna z przedrostkiem
-/// [`GUARD_PREFIXES`], `AURA_CELL_LEASE` i `AURA_CELL_MANIFEST_SERVICE` (usługa manifestu, którą
-/// strażnik porównuje z wiązaniem usługi, FW-316); nadzorca dokłada [`guard_listen`], gdy związał
+/// [`GUARD_PREFIXES`], `AURA_CELL_LEASE`, `AURA_CELL_MANIFEST_SERVICE` (usługa manifestu, którą
+/// strażnik porównuje z wiązaniem usługi, FW-316) i `AURA_CELL_GUARD_MEMORY` (limit pamięci, z
+/// którego strażnik liczy swoje granice); nadzorca dokłada [`guard_listen`], gdy związał
 /// port.
 /// Operator, który sam ustawia [`GUARD_LISTEN`], to błąd: adres strażnika zna tylko komórka.
 pub fn guard_environment(
@@ -180,6 +183,7 @@ pub fn guard_environment(
         if named(&name, |name| {
             name == "AURA_CELL_LEASE"
                 || name == "AURA_CELL_MANIFEST_SERVICE"
+                || name == "AURA_CELL_GUARD_MEMORY"
                 || GUARD_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
         }) {
             environment.push((name, value));
@@ -334,6 +338,7 @@ mod tests {
             ("AURA_CELL_DEV", "1"),
             ("AURA_CELL_LEASE", "lease"),
             ("AURA_CELL_MANIFEST_SERVICE", "echo"),
+            ("AURA_CELL_GUARD_MEMORY", "67108864"),
             ("AURA_CELL_PORT", "0"),
             ("AURA_CELL_GUARD_PORT", "0"),
             ("AURA_CELL_PROBE_PORT", "0"),
@@ -356,6 +361,7 @@ mod tests {
                 ("AURA_CELL_DEV", "1"),
                 ("AURA_CELL_LEASE", "lease"),
                 ("AURA_CELL_MANIFEST_SERVICE", "echo"),
+                ("AURA_CELL_GUARD_MEMORY", "67108864"),
                 ("AURA_CELL_PORT", "8790"),
                 ("AURA_CELL_PROBE_PORT", "792"),
             ])
@@ -365,6 +371,7 @@ mod tests {
             pairs(&[
                 ("AURA_CELL_LEASE", "lease"),
                 ("AURA_CELL_MANIFEST_SERVICE", "echo"),
+                ("AURA_CELL_GUARD_MEMORY", "67108864"),
                 ("AURA_GUARD_WORKLOAD_DIGEST", DIGEST),
                 ("AURA_GUARD_UPSTREAM", "127.0.0.1:8091"),
                 ("KOREA_SERVER_LOG", "info"),

@@ -237,15 +237,14 @@ mod cell {
                 life,
                 stage,
                 addressee,
-                serving,
             } = aura_guard::life::start(config, deliveries)?;
             let serve_link = ServeLink::new(addressee, stage, deliver)?;
             serve_link.relink(generation, link)?;
             tokio::spawn(Arc::clone(&serve_link).push());
 
             let server =
-                korea::server::Server::on(std::net::TcpListener::from(listener), &envelope)?
-                    .ready_when(serving);
+                korea::server::Server::on(std::net::TcpListener::from(listener), &envelope)?;
+            let limits = guard.limits();
             tracing::info!(address = %server.local_addr(), generation, "guarding");
             let (stopping, stop) = tokio::sync::oneshot::channel();
             let following = tokio::spawn(async move {
@@ -262,7 +261,7 @@ mod cell {
                 let _ = stop.await;
             };
             tokio::select! {
-                served = server.serve_http(guard, &[], shutdown) => served?,
+                served = server.serve_http(guard, limits, shutdown) => served?,
                 ended = life => return Err(format!("the guard ended: {ended}").into()),
             }
             following.await??;

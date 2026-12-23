@@ -214,6 +214,7 @@ impl GuardDirectories {
         let mut variables =
             common::guard_variables(self.state.path(), &self.tokens.path().join("token"));
         variables.push(("AURA_CELL_MANIFEST_SERVICE".to_owned(), "echo".to_owned()));
+        variables.push(("AURA_CELL_GUARD_MEMORY".to_owned(), "67108864".to_owned()));
         variables
     }
 }
