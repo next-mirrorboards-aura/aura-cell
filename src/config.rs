@@ -15,14 +15,19 @@
 //! - `AURA_CELL_PORT`: port komórki, domyślnie [`crate::PORT`]; czyta go tylko build bez
 //!   optymalizacji (`debug_assertions`), czyli testy, które uruchamiają nadzorcę obok siebie.
 //!   Mierzony obraz (`image/`, `--release`) zawsze słucha na [`crate::PORT`]: operator ani provider
-//!   nie przesunie portu, który potem zająłby najemca (M3 przeglądu planu K17 S5). `0` to port od systemu: nadzorca zgłasza
-//!   związany port w wierszu `holding the port` i podaje go częściom roboczym, a sonda odmawia,
-//!   bo musi znać port ([`crate::ready::ReadyError::SystemPort`]);
+//!   nie przesunie portu, który potem zająłby najemca (M3 przeglądu planu K17 S5). `0` to port od
+//!   systemu: nadzorca zgłasza związany port w wierszu `holding the ports` i podaje go dzieciom;
 //! - `AURA_CELL_GUARD_PORT`: port strażnika, domyślnie [`crate::GUARD_PORT`]; tak samo tylko
-//!   w buildzie testów, `0` to port od systemu.
+//!   w buildzie testów, `0` to port od systemu;
+//! - `AURA_CELL_PROBE_PORT`: port sondy, domyślnie [`crate::PROBE_PORT`]; tak samo tylko
+//!   w buildzie testów, `0` to port od systemu;
+//! - `AURA_CELL_POD_PROBES`: `1`, gdy port sondy ma przyjmować połączenia z samego poda (testy,
+//!   które pytają z pętli zwrotnej); czyta ją tylko build testów (zła wartość kończy nadzorcę na
+//!   starcie), a w komórce port sondy zawsze zamyka połączenia z poda;
 //!
 //! Dzieci nadzorcy dostają środowisko jawną listą ([`serve_environment`], [`guard_environment`]):
-//! `serve` same `AURA_CELL_*`, strażnik swoje koperty, najem i usługę manifestu.
+//! `serve` same `AURA_CELL_*` z portem komórki i portem sondy, które związał nadzorca, strażnik swoje
+//! koperty, najem i usługę manifestu.
 
 use std::ffi::{OsStr, OsString};
 
@@ -60,6 +65,8 @@ pub enum ConfigError {
     },
     #[error("{0} is set by the cell, not by its operator")]
     SetByTheCell(&'static str),
+    #[error("AURA_CELL_POD_PROBES is {0:?}; it is 1 or unset")]
+    PodProbes(String),
 }
 
 /// Czyta port komórki przez `lookup`; `0` to port od systemu.
@@ -70,6 +77,27 @@ pub fn port(lookup: impl Fn(&str) -> Option<String>) -> Result<u16, ConfigError>
 /// Czyta port strażnika przez `lookup`; `0` to port od systemu.
 pub fn guard_port(lookup: impl Fn(&str) -> Option<String>) -> Result<u16, ConfigError> {
     port_of(&lookup, "AURA_CELL_GUARD_PORT", crate::GUARD_PORT)
+}
+
+/// Czyta port sondy przez `lookup`; `0` to port od systemu.
+pub fn probe_port(lookup: impl Fn(&str) -> Option<String>) -> Result<u16, ConfigError> {
+    port_of(&lookup, "AURA_CELL_PROBE_PORT", crate::PROBE_PORT)
+}
+
+/// Czy port sondy przyjmuje połączenia z samego poda: w buildzie wydania nigdy.
+#[cfg(not(debug_assertions))]
+pub fn pod_probes(_lookup: impl Fn(&str) -> Option<String>) -> Result<bool, ConfigError> {
+    Ok(false)
+}
+
+/// Czy port sondy przyjmuje połączenia z samego poda: w buildzie testów z `AURA_CELL_POD_PROBES=1`.
+#[cfg(debug_assertions)]
+pub fn pod_probes(lookup: impl Fn(&str) -> Option<String>) -> Result<bool, ConfigError> {
+    match lookup("AURA_CELL_POD_PROBES") {
+        None => Ok(false),
+        Some(value) if value == "1" => Ok(true),
+        Some(value) => Err(ConfigError::PodProbes(value)),
+    }
 }
 
 /// Port ze zmiennej `variable` w buildzie testów; w buildzie wydania zawsze `default`.
@@ -113,10 +141,12 @@ fn named(name: &OsStr, test: impl Fn(&str) -> bool) -> bool {
 }
 
 /// Środowisko `serve` ze środowiska nadzorcy `variables`: każda zmienna `AURA_CELL_*` poza portami,
-/// i `AURA_CELL_PORT` równe portowi `port`, który nadzorca związał.
+/// `AURA_CELL_PORT` równe portowi `port` i `AURA_CELL_PROBE_PORT` równe portowi sondy `probe_port`,
+/// które nadzorca związał.
 pub fn serve_environment(
     variables: impl IntoIterator<Item = (OsString, OsString)>,
     port: u16,
+    probe_port: u16,
 ) -> Vec<(OsString, OsString)> {
     let mut environment: Vec<_> = variables
         .into_iter()
@@ -125,10 +155,12 @@ pub fn serve_environment(
                 name.starts_with("AURA_CELL_")
                     && name != "AURA_CELL_PORT"
                     && name != "AURA_CELL_GUARD_PORT"
+                    && name != "AURA_CELL_PROBE_PORT"
             })
         })
         .collect();
     environment.push(("AURA_CELL_PORT".into(), port.to_string().into()));
+    environment.push(("AURA_CELL_PROBE_PORT".into(), probe_port.to_string().into()));
     environment
 }
 
@@ -204,28 +236,57 @@ mod tests {
         })
     }
 
-    /// W buildzie wydania (mierzony obraz) porty są zawsze portami komórki i strażnika, cokolwiek
-    /// mówi środowisko.
+    /// W buildzie wydania (mierzony obraz) porty są zawsze portami komórki, strażnika i sondy,
+    /// cokolwiek mówi środowisko.
     #[cfg(not(debug_assertions))]
     #[test]
     fn a_release_build_listens_on_its_own_ports() {
         let set = |name: &str| (name.starts_with("AURA_CELL_")).then(|| "8080".to_owned());
         assert_eq!(port(set), Ok(crate::PORT));
         assert_eq!(guard_port(set), Ok(crate::GUARD_PORT));
+        assert_eq!(probe_port(set), Ok(crate::PROBE_PORT));
+        assert_eq!(pod_probes(|_| Some("1".to_owned())), Ok(false));
+    }
+
+    /// W buildzie testów port sondy przyjmuje sam pod tylko z `AURA_CELL_POD_PROBES=1`.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_pod_probes_only_with_one() {
+        let lookup = |value: Option<&'static str>| {
+            move |name: &str| {
+                (name == "AURA_CELL_POD_PROBES")
+                    .then(|| value.map(str::to_owned))
+                    .flatten()
+            }
+        };
+        assert_eq!(pod_probes(lookup(None)), Ok(false));
+        assert_eq!(pod_probes(lookup(Some("1"))), Ok(true));
+        for bad in ["", "0", "true", "01", " 1"] {
+            assert_eq!(
+                pod_probes(lookup(Some(bad))),
+                Err(ConfigError::PodProbes(bad.to_owned())),
+                "{bad:?}"
+            );
+        }
     }
 
     /// W buildzie testów port jest liczbą od 1 bez zer wiodących albo `0` (od systemu); bez
-    /// zmiennej to port komórki albo strażnika, każdy ze swojej zmiennej.
+    /// zmiennej to port komórki, strażnika albo sondy, każdy ze swojej zmiennej.
     #[cfg(debug_assertions)]
     #[test]
     fn the_port_is_the_port_of_the_cell_or_a_number() {
         type Read = fn(&dyn Fn(&str) -> Option<String>) -> Result<u16, ConfigError>;
-        let ports: [(&str, Read, u16); 2] = [
+        let ports: [(&'static str, Read, u16); 3] = [
             ("AURA_CELL_PORT", |lookup| port(lookup), crate::PORT),
             (
                 "AURA_CELL_GUARD_PORT",
                 |lookup| guard_port(lookup),
                 crate::GUARD_PORT,
+            ),
+            (
+                "AURA_CELL_PROBE_PORT",
+                |lookup| probe_port(lookup),
+                crate::PROBE_PORT,
             ),
         ];
         for (variable, read, default) in ports {
@@ -246,11 +307,7 @@ mod tests {
                 assert_eq!(
                     read(&lookup(Some(bad))),
                     Err(ConfigError::Port {
-                        variable: if variable == "AURA_CELL_PORT" {
-                            "AURA_CELL_PORT"
-                        } else {
-                            "AURA_CELL_GUARD_PORT"
-                        },
+                        variable,
                         value: bad.to_owned()
                     }),
                     "{variable}={bad:?}"
@@ -278,6 +335,7 @@ mod tests {
             ("AURA_CELL_MANIFEST_SERVICE", "echo"),
             ("AURA_CELL_PORT", "0"),
             ("AURA_CELL_GUARD_PORT", "0"),
+            ("AURA_CELL_PROBE_PORT", "0"),
             ("AURA_GUARD_STATE_KEY", "secret"),
             ("AURA_GUARD_SERVICE", "{}"),
             ("KOREA_SERVER_LOG", "info"),
@@ -292,12 +350,13 @@ mod tests {
         ));
 
         assert_eq!(
-            serve_environment(supervisor.clone(), 8790),
+            serve_environment(supervisor.clone(), 8790, 792),
             pairs(&[
                 ("AURA_CELL_DEV", "1"),
                 ("AURA_CELL_LEASE", "lease"),
                 ("AURA_CELL_MANIFEST_SERVICE", "echo"),
                 ("AURA_CELL_PORT", "8790"),
+                ("AURA_CELL_PROBE_PORT", "792"),
             ])
         );
         assert_eq!(

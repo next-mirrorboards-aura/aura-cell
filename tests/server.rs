@@ -24,7 +24,10 @@ use aura_cell::report::{Configfs, Reporter, Tsm};
 use aura_cell::secrets::{
     OFFER_LIFETIME, OfferKey, OpenRefusal, Opened, Opener, Package, Recipient,
 };
-use aura_cell::server::{Cell, Limits, listen, serve};
+use aura_cell::server::{
+    Cell, Limits, MAX_PROBES_PER_SOURCE, NOT_READY, NOT_STARTED, PROBE_CONNECTION, PROBE_OK,
+    READY_PATH, STARTED_PATH, listen, listen_probe, serve,
+};
 use aura_cell::source::PodAddresses;
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::cell::report_data::{SPKI_BYTES, Service, nonce_data, secrets_data, tls_data};
@@ -96,6 +99,8 @@ impl ServerCertVerifier for Pin {
 
 struct Running {
     address: SocketAddr,
+    /// Port sondy `serve`.
+    probe: SocketAddr,
     link: Arc<GuardLink>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
@@ -317,9 +322,15 @@ fn lease_at(at: usize) -> Lease {
     Lease::parse(vectors["vectors"][at]["lease_text"].as_str().unwrap()).unwrap()
 }
 
+/// Limity komórki w testach: port sondy przyjmuje pętlę zwrotną, z której pytają testy.
+const TESTS: Limits = Limits {
+    pod_probes: true,
+    ..Limits::CELL
+};
+
 impl Running {
     async fn start(reporter: Reporter) -> Running {
-        Running::start_with(reporter, Limits::CELL).await
+        Running::start_with(reporter, TESTS).await
     }
 
     /// Komórka testu, której domena sekretów przyjmuje pętlę zwrotną.
@@ -328,7 +339,7 @@ impl Running {
             Reporter::Dev,
             Limits {
                 pod_secrets: true,
-                ..Limits::CELL
+                ..TESTS
             },
         )
         .await
@@ -342,6 +353,8 @@ impl Running {
     async fn start_opening(reporter: Reporter, limits: Limits, opener: Arc<dyn Opener>) -> Running {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let probe = listen_probe(0).unwrap();
+        let probe_address = SocketAddr::from(([127, 0, 0, 1], probe.local_addr().unwrap().port()));
         let link = Arc::new(GuardLink::default());
         let inbox = Arc::new(Inbox::new(Arc::clone(&link), opener));
         tokio::spawn(Arc::clone(&inbox).follow());
@@ -354,7 +367,7 @@ impl Running {
         });
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            serve(listener, cell, limits, async move {
+            serve(listener, probe, cell, limits, async move {
                 let _ = stopped.await;
             })
             .await
@@ -363,6 +376,7 @@ impl Running {
 
         Running {
             address,
+            probe: probe_address,
             link,
             stop: Some(stop),
             task: Some(task),
@@ -375,6 +389,55 @@ impl Running {
             .await
             .expect("the server stops")
             .unwrap();
+    }
+}
+
+/// Odpowiedź portu sondy `probe` na bajty `request`: status z wiersza statusu (`None` bez
+/// odpowiedzi) i ciało; `serve` zamyka połączenie po odpowiedzi.
+async fn ask_raw(probe: SocketAddr, request: &[u8]) -> (Option<u16>, String) {
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(probe))
+        .await
+        .expect("serve takes the connection of the probe")
+        .unwrap();
+    let _ = stream.write_all(request).await;
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut answer))
+        .await
+        .expect("serve closes the probe");
+    let answer = String::from_utf8(answer).unwrap();
+    let Some((head, body)) = answer.split_once("\r\n\r\n") else {
+        assert!(answer.is_empty(), "{answer:?}");
+        return (None, String::new());
+    };
+    let status = head
+        .strip_prefix("HTTP/1.1 ")
+        .and_then(|rest| rest.get(..3))
+        .and_then(|code| code.parse().ok());
+    (status, body.to_owned())
+}
+
+/// `GET path` na porcie sondy `probe`, jak sonda `httpGet` kubeleta.
+async fn ask(probe: SocketAddr, path: &str) -> (Option<u16>, String) {
+    ask_raw(
+        probe,
+        format!("GET {path} HTTP/1.1\r\nHost: cell\r\nUser-Agent: kube-probe/1.34\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+}
+
+/// Odpowiedź `serve` na sondę gotowości: `ok` albo powód z 503 bez przedrostka [`NOT_READY`].
+async fn readiness(cell: &Running) -> String {
+    match ask(cell.probe, READY_PATH).await {
+        (Some(200), body) => {
+            assert_eq!(body, PROBE_OK);
+            body
+        }
+        (Some(503), body) => body
+            .strip_prefix(NOT_READY)
+            .unwrap_or_else(|| panic!("{body:?}"))
+            .to_owned(),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -700,9 +763,7 @@ async fn what_is_not_a_quote_is_refused_with_a_short_text() {
         ),
         ("GET", "/quote", Vec::new(), 405, "method not allowed"),
         ("POST", "/info", Vec::new(), 405, "method not allowed"),
-        ("DELETE", "/healthz", Vec::new(), 405, "method not allowed"),
         ("GET", "/secrets", Vec::new(), 405, "method not allowed"),
-        ("POST", "/readyz", Vec::new(), 405, "method not allowed"),
         (
             "POST",
             "/quote",
@@ -724,10 +785,11 @@ async fn what_is_not_a_quote_is_refused_with_a_short_text() {
             403,
             "the secrets domain is not for the pod itself",
         ),
-        ("GET", "/readyz", Vec::new(), 503, "no guard"),
         ("GET", "/", Vec::new(), 404, "not found"),
         ("GET", "/quote/", Vec::new(), 404, "not found"),
-        ("GET", "/healthz", Vec::new(), 200, "ok"),
+        // Sondy pytają port sondy, nie TLS.
+        ("GET", "/healthz", Vec::new(), 404, "not found"),
+        ("GET", "/readyz", Vec::new(), 404, "not found"),
     ];
 
     for (method, path, body, status, text) in cases {
@@ -796,6 +858,160 @@ async fn a_missing_report_is_503_without_its_detail() {
     cell.stop().await;
 }
 
+/// Port sondy: `GET /started` i `GET /ready` dają 200 `ok` albo 503 z jednym zdaniem z listy,
+/// dosłownie (bez końca wiersza); inne ścieżki 404, inne metody 405. Sonda startu daje 200, gdy
+/// `serve` ma łącze ze strażnikiem: po końcu łącza 503, po nowym łączu znowu 200.
+#[tokio::test]
+async fn the_probe_port_answers_both_paths() {
+    let cell = Running::start(Reporter::Dev).await;
+    assert_eq!(
+        ask(cell.probe, STARTED_PATH).await,
+        (Some(503), "the cell has not started: no guard".to_owned())
+    );
+    assert_eq!(NOT_STARTED, "the cell has not started: no guard");
+    assert_eq!(
+        ask(cell.probe, READY_PATH).await,
+        (Some(503), "the cell is not ready: no guard".to_owned())
+    );
+
+    let guard = link_guard(&cell, 1, vec![ready(GuardStage::AwaitingSecrets)], |_| None).await;
+    assert_eq!(
+        ask(cell.probe, STARTED_PATH).await,
+        (Some(200), "ok".to_owned())
+    );
+    assert_eq!(
+        ask(cell.probe, READY_PATH).await,
+        (
+            Some(503),
+            "the cell is not ready: the guard holds no state key".to_owned()
+        )
+    );
+
+    // Strażnik pada: koniec łącza (tu łącze generacji 2, którego strażnik od razu znika) to 503
+    // sondy startu, nowe łącze (Relink) to znowu 200.
+    drop(guard.taken);
+    let mut state = cell.link.state();
+    let (serve_end, guard_end) = aura_cell::control::pair().unwrap();
+    drop(guard_end);
+    cell.link.relink(2, serve_end).unwrap();
+    state.wait_for(Option::is_none).await.unwrap();
+    guard.thread.join().unwrap();
+    assert_eq!(
+        ask(cell.probe, STARTED_PATH).await,
+        (Some(503), NOT_STARTED.to_owned())
+    );
+    let _second = link_guard(&cell, 3, vec![ready(GuardStage::Serving)], |_| None).await;
+    assert_eq!(
+        ask(cell.probe, STARTED_PATH).await,
+        (Some(200), "ok".to_owned())
+    );
+    assert_eq!(
+        ask(cell.probe, READY_PATH).await,
+        (Some(200), "ok".to_owned())
+    );
+
+    for (request, status) in [
+        (&b"GET /healthz HTTP/1.1\r\nHost: c\r\n\r\n"[..], 404),
+        (b"GET /readyz HTTP/1.1\r\nHost: c\r\n\r\n", 404),
+        (b"GET /info HTTP/1.1\r\nHost: c\r\n\r\n", 404),
+        (b"GET /ready/ HTTP/1.1\r\nHost: c\r\n\r\n", 404),
+        (b"GET /READY HTTP/1.1\r\nHost: c\r\n\r\n", 404),
+        (
+            b"POST /ready HTTP/1.1\r\nHost: c\r\nContent-Length: 2\r\n\r\nok",
+            405,
+        ),
+        (b"HEAD /started HTTP/1.1\r\nHost: c\r\n\r\n", 405),
+        (b"PUT /started HTTP/1.1\r\nHost: c\r\n\r\n", 405),
+    ] {
+        let (got, _) = ask_raw(cell.probe, request).await;
+        assert_eq!(got, Some(status), "{:?}", String::from_utf8_lossy(request));
+    }
+
+    cell.stop().await;
+}
+
+/// Żadna odpowiedź portu sondy nie jest przekierowaniem: kubelet bierze 3xx za sukces.
+#[tokio::test]
+async fn no_answer_of_the_probe_port_is_a_redirect() {
+    let cell = Running::start(Reporter::Dev).await;
+    let long = format!("GET /{} HTTP/1.1\r\nHost: c\r\n\r\n", "a".repeat(10_000));
+    let requests: Vec<Vec<u8>> = [
+        "GET /started HTTP/1.1\r\nHost: c\r\n\r\n",
+        "GET /ready HTTP/1.1\r\nHost: c\r\n\r\n",
+        "GET //ready HTTP/1.1\r\nHost: c\r\n\r\n",
+        "GET /ready?x=1 HTTP/1.1\r\nHost: c\r\n\r\n",
+        "GET http://cell/ready HTTP/1.1\r\nHost: c\r\n\r\n",
+        "GET /ready HTTP/1.0\r\n\r\n",
+        "OPTIONS * HTTP/1.1\r\nHost: c\r\n\r\n",
+        "CONNECT cell:792 HTTP/1.1\r\nHost: c\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: c\r\n\r\n",
+        "GET /ready HTTP/2.0\r\n\r\n",
+        "nonsense\r\n\r\n",
+        long.as_str(),
+    ]
+    .iter()
+    .map(|request| request.as_bytes().to_vec())
+    .collect();
+    for request in requests {
+        let (status, body) = ask_raw(cell.probe, &request).await;
+        assert!(
+            !status.is_some_and(|status| (300..400).contains(&status)),
+            "{status:?} {body:?} for {:?}",
+            String::from_utf8_lossy(&request[..request.len().min(40)])
+        );
+    }
+
+    cell.stop().await;
+}
+
+/// Port sondy zamyka od razu połączenia z samego poda (najemca; tu pętla zwrotna), zanim cokolwiek
+/// przeczyta: komórka bez `pod_probes` nie odpowiada pętli zwrotnej niczym.
+#[tokio::test]
+async fn the_probe_port_closes_on_the_pod() {
+    let cell = Running::start_with(Reporter::Dev, Limits::CELL).await;
+    let _guard = link_guard(&cell, 1, vec![ready(GuardStage::Serving)], |_| None).await;
+    for probe in [
+        cell.probe,
+        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, cell.probe.port())),
+    ] {
+        assert_eq!(
+            ask(probe, STARTED_PATH).await,
+            (None, String::new()),
+            "{probe}"
+        );
+    }
+
+    cell.stop().await;
+}
+
+/// Port sondy ma własny limit rozmów: ponad [`MAX_PROBES_PER_SOURCE`] milczących połączeń
+/// z jednego źródła kolejne `serve` zamyka od razu, bez odpowiedzi; milczące kończą się po
+/// [`PROBE_CONNECTION`], a ruch TLS na porcie komórki idzie przez cały czas.
+#[tokio::test]
+async fn the_probe_port_takes_few_connections_at_once() {
+    let cell = Running::start(Reporter::Dev).await;
+    let mut silent = Vec::new();
+    for _ in 0..MAX_PROBES_PER_SOURCE {
+        silent.push(TcpStream::connect(cell.probe).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let begun = std::time::Instant::now();
+    assert_eq!(ask(cell.probe, STARTED_PATH).await, (None, String::new()));
+    assert!(begun.elapsed() < PROBE_CONNECTION / 2, "closed at once");
+    assert_eq!(
+        call(cell.address, "GET", "/info", b"").await.status,
+        200,
+        "TLS next to the probes"
+    );
+
+    tokio::time::sleep(PROBE_CONNECTION + Duration::from_millis(200)).await;
+    assert_eq!(ask(cell.probe, STARTED_PATH).await.0, Some(503));
+    drop(silent);
+
+    cell.stop().await;
+}
+
 #[tokio::test]
 async fn a_silent_connection_holds_no_one_else() {
     let cell = Running::start(Reporter::Dev).await;
@@ -803,7 +1019,7 @@ async fn a_silent_connection_holds_no_one_else() {
     let _silent: Vec<TcpStream> = silent_connections(cell.address, 8).await;
     let answer = tokio::time::timeout(
         Duration::from_secs(5),
-        call(cell.address, "GET", "/healthz", b""),
+        call(cell.address, "GET", "/info", b""),
     )
     .await
     .expect("served past the silent connections");
@@ -867,7 +1083,7 @@ async fn reports_past_the_rate_are_429_and_the_rest_is_served() {
     let limits = Limits {
         reports_per_second: 1,
         report_burst: 2,
-        ..Limits::CELL
+        ..TESTS
     };
     let cell = Running::start_with(Reporter::Dev, limits).await;
 
@@ -898,7 +1114,7 @@ async fn reports_past_the_rate_are_429_and_the_rest_is_served() {
 async fn a_connection_that_holds_back_its_body_is_cut_off() {
     let limits = Limits {
         connection: Duration::from_millis(500),
-        ..Limits::CELL
+        ..TESTS
     };
     let cell = Running::start_with(Reporter::Dev, limits).await;
 
@@ -926,7 +1142,7 @@ async fn a_connection_carries_one_request() {
     let cell = Running::start(Reporter::Dev).await;
 
     let mut tls = raw(cell.address).await;
-    tls.write_all(b"GET /healthz HTTP/1.1\r\nhost: aura-cell\r\n\r\nGET /healthz HTTP/1.1\r\nhost: aura-cell\r\n\r\n")
+    tls.write_all(b"GET /info HTTP/1.1\r\nhost: aura-cell\r\n\r\nGET /info HTTP/1.1\r\nhost: aura-cell\r\n\r\n")
         .await
         .unwrap();
     let mut answers = Vec::new();
@@ -981,8 +1197,9 @@ async fn the_cell_listens_on_ipv6_and_ipv4_at_once() {
         pod: PodAddresses::default(),
     });
     let (stop, stopped) = oneshot::channel::<()>();
+    let probe = listen_probe(0).unwrap();
     let task = tokio::spawn(async move {
-        serve(listener, cell, Limits::CELL, async move {
+        serve(listener, probe, cell, TESTS, async move {
             let _ = stopped.await;
         })
         .await
@@ -992,7 +1209,7 @@ async fn the_cell_listens_on_ipv6_and_ipv4_at_once() {
     for address in ["127.0.0.1", "::1"] {
         let address = SocketAddr::new(address.parse().unwrap(), port);
         assert_eq!(
-            call(address, "GET", "/healthz", b"").await.status,
+            call(address, "GET", "/info", b"").await.status,
             200,
             "{address}"
         );
@@ -1085,11 +1302,7 @@ async fn a_report_for_secrets_binds_the_offer_key() {
         info["guard"],
         json!({ "generation": 1, "stage": "awaiting_secrets" })
     );
-    let readyz = call(cell.address, "GET", "/readyz", b"").await;
-    assert_eq!(
-        (readyz.status, readyz.text().as_str()),
-        (503, "the guard holds no state key")
-    );
+    assert_eq!(readiness(&cell).await, "the guard holds no state key");
 
     cell.stop().await;
 }
@@ -1161,7 +1374,7 @@ async fn a_package_goes_to_the_guard_and_its_proof_comes_back() {
         })
         .await
         .unwrap();
-    assert_eq!(call(cell.address, "GET", "/readyz", b"").await.status, 200);
+    assert_eq!(readiness(&cell).await, "ok");
 
     cell.stop().await;
 }
@@ -1266,7 +1479,7 @@ async fn a_real_package_reaches_a_real_guard() {
         Reporter::Dev,
         Limits {
             pod_secrets: true,
-            ..Limits::CELL
+            ..TESTS
         },
         Arc::new(aura_cell::secrets::CellOpener),
     )
@@ -1345,8 +1558,7 @@ async fn a_package_for_the_guard_before_a_restart_is_refused() {
     assert_eq!((quote.status, quote.text().as_str()), (503, "no guard"));
     let answer = deliver(cell.address, &package(&old)).await;
     assert_eq!((answer.status, answer.text().as_str()), (503, "no guard"));
-    let readyz = call(cell.address, "GET", "/readyz", b"").await;
-    assert_eq!((readyz.status, readyz.text().as_str()), (503, "no guard"));
+    assert_eq!(readiness(&cell).await, "no guard");
     let info = call(cell.address, "GET", "/info", b"").await.json();
     assert_eq!(info["guard"], Value::Null);
 
@@ -1450,34 +1662,28 @@ fn serving_echo(
 }
 
 /// Gotowość (H1): każdy stan strażnika poza oczekiwaniem na klucz i poza wiązaniem usługi, które
-/// wskazuje inny najem (FW-316), tylko strażnik tego najmu; `/info` podaje sam stan.
+/// wskazuje inny najem (FW-316), tylko strażnik tego najmu, na porcie sondy; `/info` podaje sam
+/// stan.
 #[tokio::test]
 async fn the_cell_is_ready_once_its_guard_holds_a_state_key_and_serves_its_binding() {
     let cell = Running::for_secrets().await;
-    for (generation, stage, status, text) in [
+    for (generation, stage, answer) in [
         (
             1,
             GuardStage::AwaitingSecrets,
-            503,
             "the guard holds no state key",
         ),
-        (2, GuardStage::Starting, 200, "ok"),
-        (3, GuardStage::Serving, 200, "ok"),
+        (2, GuardStage::Starting, "ok"),
+        (3, GuardStage::Serving, "ok"),
         (
             4,
             GuardStage::Unbound,
-            503,
             "the binding of the service does not point to this guard",
         ),
-        (5, GuardStage::Refusing, 200, "ok"),
+        (5, GuardStage::Refusing, "ok"),
     ] {
         let _guard = link_guard(&cell, generation, vec![ready(stage)], |_| None).await;
-        let readyz = call(cell.address, "GET", "/readyz", b"").await;
-        assert_eq!(
-            (readyz.status, readyz.text().as_str()),
-            (status, text),
-            "{stage:?}"
-        );
+        assert_eq!(readiness(&cell).await, answer, "{stage:?}");
         assert_eq!(
             call(cell.address, "GET", "/info", b"").await.json()["guard"],
             json!({ "generation": generation, "stage": stage.name() }),
@@ -1593,11 +1799,7 @@ async fn a_guard_without_a_state_or_of_another_lease_takes_no_secrets() {
             "{path}"
         );
     }
-    let readyz = call(cell.address, "GET", "/readyz", b"").await;
-    assert_eq!(
-        (readyz.status, readyz.text().as_str()),
-        (503, "the guard has not told its state")
-    );
+    assert_eq!(readiness(&cell).await, "the guard has not told its state");
     let info = call(cell.address, "GET", "/info", b"").await.json();
     assert_eq!(info["guard"], json!({ "generation": 1, "stage": null }));
 
@@ -1611,11 +1813,7 @@ async fn a_guard_without_a_state_or_of_another_lease_takes_no_secrets() {
         (answer.status, answer.text().as_str()),
         (503, "the guard is of another lease")
     );
-    let readyz = call(cell.address, "GET", "/readyz", b"").await;
-    assert_eq!(
-        (readyz.status, readyz.text().as_str()),
-        (503, "the guard is of another lease")
-    );
+    assert_eq!(readiness(&cell).await, "the guard is of another lease");
 
     cell.stop().await;
 }
@@ -1664,7 +1862,7 @@ async fn the_secrets_domain_has_its_own_rate() {
             reports_per_second: 1,
             report_burst: 1,
             pod_secrets: true,
-            ..Limits::CELL
+            ..TESTS
         },
     )
     .await;
@@ -1725,13 +1923,16 @@ mod supervised {
     /// zawisł; zwykle przychodzą po milisekundach.
     const HUNG: Duration = Duration::from_secs(30);
 
+    /// Najdłuższe czekanie na `ok` sondy startu komórki: wspólne na wszystkie próby.
+    const HEALTHY: Duration = Duration::from_secs(30);
+
     /// Nadzorca zaraz po starcie: proces, dziennik, porty z wiersza `holding the ports` (kanał
     /// zamyka się z końcem stderr) i wątek, który czyta stderr.
     struct Spawned {
         process: std::process::Child,
         _guard: GuardDirectories,
         log: Arc<Mutex<String>>,
-        holding: std::sync::mpsc::Receiver<Option<(u16, u16)>>,
+        holding: std::sync::mpsc::Receiver<Option<(u16, u16, u16)>>,
         reader: std::thread::JoinHandle<()>,
     }
 
@@ -1742,6 +1943,7 @@ mod supervised {
         _guard: GuardDirectories,
         port: u16,
         guard_port: u16,
+        probe_port: u16,
         log: Arc<Mutex<String>>,
     }
 
@@ -1766,7 +1968,8 @@ mod supervised {
             Supervised::with(&[("AURA_CELL_LEASE", &lease().to_string())])
         }
 
-        /// `AURA_CELL_PORT=0` i `AURA_CELL_GUARD_PORT=0`: porty daje system nadzorcy, który je wiąże
+        /// `AURA_CELL_PORT=0`, `AURA_CELL_GUARD_PORT=0` i `AURA_CELL_PROBE_PORT=0`: porty daje system
+        /// nadzorcy, który je wiąże
         /// i zgłasza w wierszu `holding the ports`; test nigdy nie trzyma numeru portu, którego
         /// nikt nie związał.
         fn with(environment: &[(&str, &str)]) -> Supervised {
@@ -1778,7 +1981,7 @@ mod supervised {
                 ..
             } = Supervised::spawn(environment);
             // Nadzorca, który kończy się przed tym wierszem, zamyka stderr, a z nim kanał.
-            let (port, guard_port) = match holding.recv_timeout(HUNG) {
+            let (port, guard_port, probe_port) = match holding.recv_timeout(HUNG) {
                 Ok(Some(ports)) => ports,
                 outcome => {
                     stop(&mut process);
@@ -1794,6 +1997,7 @@ mod supervised {
                 _guard,
                 port,
                 guard_port,
+                probe_port,
                 log,
             }
         }
@@ -1808,6 +2012,9 @@ mod supervised {
                 .envs(guard.variables())
                 .env("AURA_CELL_PORT", "0")
                 .env("AURA_CELL_GUARD_PORT", "0")
+                .env("AURA_CELL_PROBE_PORT", "0")
+                // Testy pytają port sondy z pętli zwrotnej, czyli z samego poda.
+                .env("AURA_CELL_POD_PROBES", "1")
                 .envs(environment.iter().copied())
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -1823,7 +2030,15 @@ mod supervised {
                 use std::io::BufRead;
                 for line in io::BufReader::new(stderr).lines().map_while(Result::ok) {
                     if line.contains("holding the ports") {
-                        let _ = held.send(field(&line, "port").zip(field(&line, "guard_port")));
+                        let ports = (
+                            field(&line, "port"),
+                            field(&line, "guard_port"),
+                            field(&line, "probe_port"),
+                        );
+                        let _ = held.send(match ports {
+                            (Some(port), Some(guard), Some(probe)) => Some((port, guard, probe)),
+                            _ => None,
+                        });
                     }
                     let mut log = written.lock().unwrap();
                     log.push_str(&line);
@@ -1842,6 +2057,10 @@ mod supervised {
 
         fn address(&self) -> SocketAddr {
             SocketAddr::from(([127, 0, 0, 1], self.port))
+        }
+
+        fn probe(&self) -> SocketAddr {
+            SocketAddr::from(([127, 0, 0, 1], self.probe_port))
         }
 
         fn log(&self) -> String {
@@ -1886,24 +2105,45 @@ mod supervised {
             );
         }
 
-        /// Czeka, aż komórka odpowie na `/healthz`.
+        /// Czeka, aż `serve` odpowie 200 `ok` na sondę startu, najwyżej [`HEALTHY`] na całość.
         async fn healthy(&self) {
-            for _ in 0..500 {
-                if let Ok(Ok(stream)) =
-                    tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(self.address()))
+            let until = tokio::time::Instant::now() + HEALTHY;
+            let mut last = String::from("no attempt");
+            while tokio::time::Instant::now() < until {
+                let request = format!("GET {STARTED_PATH} HTTP/1.1\r\nHost: cell\r\n\r\n");
+                let answer = tokio::time::timeout_at(until, async {
+                    let mut stream = TcpStream::connect(self.probe())
                         .await
-                    && let Ok(answer) = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        call_on(stream, "GET", "/healthz", b""),
-                    )
-                    .await
-                {
-                    assert_eq!(answer.status, 200);
-                    return;
+                        .map_err(|error| format!("connect: {}", error.kind()))?;
+                    stream
+                        .write_all(request.as_bytes())
+                        .await
+                        .map_err(|error| format!("request: {}", error.kind()))?;
+                    let mut answer = Vec::new();
+                    stream
+                        .read_to_end(&mut answer)
+                        .await
+                        .map_err(|error| format!("answer: {}", error.kind()))?;
+                    Ok::<_, String>(String::from_utf8_lossy(&answer).into_owned())
+                })
+                .await;
+                match answer {
+                    Ok(Ok(answer)) if answer.starts_with("HTTP/1.1 200 ") => {
+                        assert!(answer.ends_with("\r\n\r\nok"), "{answer:?}");
+                        return;
+                    }
+                    Ok(Ok(answer)) => last = format!("{answer:?}"),
+                    Ok(Err(error)) => last = error,
+                    Err(_) => last = "no answer before the deadline".to_owned(),
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            panic!("the cell never answered:\n{}", self.log());
+            panic!(
+                "the probe port {} of the cell did not answer ok within {HEALTHY:?} \
+                 (last: {last}):\n{}",
+                self.probe_port,
+                self.log()
+            );
         }
 
         fn signal(&self, pid: i32, signal: Signal) {
@@ -1977,8 +2217,9 @@ mod supervised {
         (Some(false), true),
     ];
 
-    /// Po awarii `serve` oba porty zostają przy nadzorcy przez całą przerwę: nikt obok (IPv4,
-    /// IPv6 osobno i dual-stack, także z `SO_REUSEPORT` tego samego użytkownika) ich nie zwiąże.
+    /// Po awarii `serve` porty zostają przy nadzorcy przez całą przerwę: nikt obok (IPv4, IPv6
+    /// osobno i dual-stack, także z `SO_REUSEPORT` tego samego użytkownika) ich nie zwiąże, także
+    /// portu sondy (dual-stack jak port komórki).
     /// Połączenie z przerwy czeka w kolejce gniazda i obsługuje je nowe `serve`. Strażnika restart
     /// nie rusza: ten sam proces dostaje nowe łącze. SIGTERM kończy nadzorcę i oboje dzieci.
     #[tokio::test(flavor = "multi_thread")]
@@ -1994,7 +2235,7 @@ mod supervised {
         let mut waiting = None;
         let mut checks = 0;
         while cell.children("serve").len() < 2 {
-            for port in [cell.port, cell.guard_port] {
+            for port in [cell.port, cell.guard_port, cell.probe_port] {
                 for (v6, reuse_port) in FAMILIES {
                     assert!(
                         taken(port, v6, reuse_port),
@@ -2015,7 +2256,7 @@ mod supervised {
             call_on(
                 waiting.expect("a connection in the break"),
                 "GET",
-                "/healthz",
+                "/info",
                 b"",
             ),
         )
@@ -2086,9 +2327,10 @@ mod supervised {
         assert_eq!(cell.children("guard").len(), 1, "{}", cell.log());
     }
 
-    /// Nadzorca ze złą konfiguracją kończy się błędem, zanim związał porty i uruchomił dziecko.
+    /// Nadzorca ze złą konfiguracją kończy się błędem bez dziecka. Porty wiąże wcześniej (pierwszy
+    /// krok, przed czymkolwiek wolnym), a z jego końcem porty wracają.
     #[test]
-    fn a_supervisor_of_a_bad_configuration_ends_before_it_holds_the_ports() {
+    fn a_supervisor_of_a_bad_configuration_ends_without_a_child() {
         for (what, environment) in [
             ("no lease", vec![("AURA_CELL_DEV", "1")]),
             (
@@ -2113,6 +2355,14 @@ mod supervised {
                     ("AURA_CELL_DEV", "1"),
                     ("AURA_CELL_LEASE", "LEASE"),
                     ("AURA_GUARD_UNKNOWN", "1"),
+                ],
+            ),
+            (
+                "a bad permission of probes from the pod",
+                vec![
+                    ("AURA_CELL_DEV", "1"),
+                    ("AURA_CELL_LEASE", "LEASE"),
+                    ("AURA_CELL_POD_PROBES", "yes"),
                 ],
             ),
             (
@@ -2148,18 +2398,23 @@ mod supervised {
                 reader,
                 ..
             } = Supervised::spawn(&environment);
-            // Koniec stderr zamyka kanał: nadzorca skończył się bez wiersza `holding the ports`.
+            // Porty idą pierwsze: wiersz `holding the ports`, potem koniec stderr zamyka kanał.
             let held = holding.recv_timeout(HUNG);
-            if held != Err(std::sync::mpsc::RecvTimeoutError::Disconnected) {
+            let ended = holding.recv_timeout(HUNG);
+            if ended != Err(std::sync::mpsc::RecvTimeoutError::Disconnected) {
                 stop(&mut process);
             }
             let status = process.wait().unwrap();
             reader.join().unwrap();
             let log = log.lock().unwrap().clone();
+            assert!(
+                matches!(held, Ok(Some(_))),
+                "{what}: it did not hold the ports first\n{log}"
+            );
             assert_eq!(
-                held,
+                ended,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
-                "{what}: it held the ports or did not end\n{log}"
+                "{what}: it did not end\n{log}"
             );
             assert!(!status.success(), "{what}: {status:?}\n{log}");
             assert!(
@@ -2169,7 +2424,7 @@ mod supervised {
         }
     }
 
-    /// Nadzorca, któremu ktoś w podzie zajął port komórki albo strażnika, kończy się błędem, który
+    /// Nadzorca, któremu ktoś w podzie zajął port komórki, strażnika albo sondy, kończy się błędem, który
     /// to mówi, bez wiersza `holding the ports` i bez dziecka: port, który trzyma aura-cell, jest
     /// jej przez całe życie procesu, więc dostawca, który pyta o raport tylko komórkę po sondzie
     /// startu na tym porcie, nie trafi w cudzy serwer.
@@ -2181,6 +2436,8 @@ mod supervised {
             ("AURA_CELL_PORT", false),
             ("AURA_CELL_GUARD_PORT", true),
             ("AURA_CELL_GUARD_PORT", false),
+            ("AURA_CELL_PROBE_PORT", true),
+            ("AURA_CELL_PROBE_PORT", false),
         ] {
             let (domain, address) = if v6 {
                 (
@@ -2246,25 +2503,29 @@ mod supervised {
         }
     }
 
-    /// `serve` z `AURA_CELL_PORT=0` odmawia: port od systemu zna tylko nadzorca, który podaje
-    /// dzieciom port związany.
+    /// `serve` z `AURA_CELL_PORT=0` albo `AURA_CELL_PROBE_PORT=0` odmawia: port od systemu zna
+    /// tylko nadzorca, który podaje dzieciom port związany.
     #[test]
     fn serve_refuses_the_port_of_the_system() {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_aura-cell"))
-            .arg("serve")
-            .env_clear()
-            .env("AURA_CELL_DEV", "1")
-            .env("AURA_CELL_LEASE", lease().to_string())
-            .env("AURA_CELL_PORT", "0")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("AURA_CELL_PORT is 0: a child gets the bound port from its supervisor"),
-            "{stderr}"
-        );
+        for variable in ["AURA_CELL_PORT", "AURA_CELL_PROBE_PORT"] {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_aura-cell"))
+                .arg("serve")
+                .env_clear()
+                .env("AURA_CELL_DEV", "1")
+                .env("AURA_CELL_LEASE", lease().to_string())
+                .env(variable, "0")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(
+                    "AURA_CELL_PORT or AURA_CELL_PROBE_PORT is 0: a child gets the bound port from its supervisor"
+                ),
+                "{variable}: {stderr}"
+            );
+        }
     }
 
     /// `serve` nie wiąże portu samo: bez gniazda sterującego z nasłuchującym gniazdem TCP na swoim
@@ -2276,6 +2537,8 @@ mod supervised {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let probe_port = probe.local_addr().unwrap().port();
         let file = tempfile::tempfile().unwrap();
 
         // Gniazdo sterujące z poprawnym startem, ale z listenerem na innym porcie.
@@ -2284,7 +2547,7 @@ mod supervised {
             &supervisor,
             Control::Start {
                 generation: 1,
-                listener: other.into(),
+                listeners: vec![other.into(), probe.into()],
                 link: control::pair().unwrap().0,
             },
         )
@@ -2312,6 +2575,7 @@ mod supervised {
                 .env("AURA_CELL_DEV", "1")
                 .env("AURA_CELL_LEASE", lease().to_string())
                 .env("AURA_CELL_PORT", port.to_string())
+                .env("AURA_CELL_PROBE_PORT", probe_port.to_string())
                 .stdin(stdin)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -2338,48 +2602,28 @@ mod supervised {
         drop(supervisor);
     }
 
-    /// Sonda słyszy `serve`, a nie samą kolejkę gniazda: port trzymany przez nadzorcę bez `serve`
-    /// i gniazdo, które nikogo nie przyjmuje, to NotReady w czasie sondy.
+    /// Port sondy odpowiada dopiero `serve`, które zbudowało swój serwer TLS: port trzymany przez
+    /// nadzorcę, gdy `serve` pada przed serwerem TLS (tu bez configfs), przyjmuje połączenie do
+    /// kolejki, ale milczy, więc sonda kubeleta kończy się swoim limitem, a nie sukcesem.
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_probe_hears_serve_and_not_a_held_socket() {
-        use aura_cell::ready::{HEALTHZ, HEALTHZ_TIMEOUT, ReadyError, answers};
-        let healthz = |port| answers(port, HEALTHZ, HEALTHZ_TIMEOUT);
-
-        let cell = Supervised::start(&lease().to_string());
-        cell.healthy().await;
-        let port = cell.port;
-        tokio::task::spawn_blocking(move || healthz(port))
-            .await
-            .unwrap()
-            .unwrap();
-
+    async fn a_held_probe_port_without_serve_is_silent() {
         let failing = Supervised::failing();
         failing.wait_children("serve", 1).await;
-        let port = failing.port;
-        let started = std::time::Instant::now();
-        let answer = tokio::task::spawn_blocking(move || healthz(port))
+        let mut stream = TcpStream::connect(failing.probe()).await.unwrap();
+        stream
+            .write_all(format!("GET {STARTED_PATH} HTTP/1.1\r\nHost: cell\r\n\r\n").as_bytes())
             .await
             .unwrap();
-        assert!(matches!(answer, Err(ReadyError::Silent(_))), "{answer:?}");
-        assert!(
-            started.elapsed() < HEALTHZ_TIMEOUT * 3,
-            "{:?}",
-            started.elapsed()
-        );
-
-        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = held.local_addr().unwrap().port();
-        let answer = tokio::task::spawn_blocking(move || healthz(port))
-            .await
-            .unwrap();
-        assert!(matches!(answer, Err(ReadyError::Silent(_))), "{answer:?}");
-        drop(held);
+        let mut answer = Vec::new();
+        let silent =
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut answer)).await;
+        assert!(silent.is_err(), "{silent:?} {answer:?}\n{}", failing.log());
+        assert!(answer.is_empty());
     }
 
     /// Oboje dzieci padają pierwsze przy braku pamięci, nie dają się zrzucić ani podejrzeć
-    /// (`/proc/<pid>/environ` nieczytelne dla innych procesów tego użytkownika), a cała sonda
-    /// startu przechodzi z nadzorcą jako rodzicem. Sonda gotowości czeka na klucz stanu
-    /// strażnika, którego bez dostawy nie ma.
+    /// (`/proc/<pid>/environ` nieczytelne dla innych procesów tego użytkownika), a sonda startu
+    /// przechodzi. Sonda gotowości czeka na klucz stanu strażnika, którego bez dostawy nie ma.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_children_go_first_when_memory_runs_out_and_the_start_probe_passes() {
         let cell = Supervised::with(&[
@@ -2415,58 +2659,29 @@ mod supervised {
             }
         }
 
-        let (port, guard_port, supervisor) = (cell.port, cell.guard_port, cell.process.id());
-        let (started, ready) = tokio::task::spawn_blocking(move || {
-            (
-                aura_cell::ready::started(Path::new("/proc"), port, guard_port, supervisor),
-                aura_cell::ready::ready(Path::new("/proc"), port, guard_port, supervisor),
-            )
-        })
-        .await
-        .unwrap();
-        started.unwrap();
-        assert!(
-            matches!(
-                &ready,
-                Err(aura_cell::ready::ReadyError::NotReady(
-                    aura_cell::ready::NotReady::NoStateKey
-                ))
-            ),
-            "{ready:?}"
+        assert_eq!(
+            ask(cell.probe(), STARTED_PATH).await,
+            (Some(200), "ok".to_owned())
         );
-    }
-}
-
-/// Sonda przechodzi tylko na 200: inna odpowiedź `serve`, choćby z poprawnym TLS, to
-/// NotReady.
-#[test]
-fn only_an_answer_of_200_is_healthy() {
-    use aura_cell::ready::{HEALTHZ, HEALTHZ_TIMEOUT, ReadyError, answers};
-    use std::io::{Read, Write};
-
-    let config = Arc::new(Binding::generate().unwrap().server_config().unwrap());
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let connection = rustls::ServerConnection::new(config).unwrap();
-        let mut tls = rustls::StreamOwned::new(connection, stream);
-        let mut request = Vec::new();
-        let mut byte = [0u8; 1];
-        while !request.ends_with(b"\r\n\r\n") && tls.read(&mut byte).unwrap() == 1 {
-            request.push(byte[0]);
+        // Strażnik mógł jeszcze nie podać stanu: pyta się do oczekiwanego zdania, najwyżej
+        // HEALTHY.
+        let expected = (
+            Some(503),
+            "the cell is not ready: the guard holds no state key".to_owned(),
+        );
+        let until = tokio::time::Instant::now() + HEALTHY;
+        loop {
+            let answer = ask(cell.probe(), READY_PATH).await;
+            if answer == expected {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < until,
+                "the readiness did not become {expected:?} within {HEALTHY:?} (last: {answer:?})"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tls.write_all(
-            b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-        )
-        .unwrap();
-        tls.conn.send_close_notify();
-        let _ = tls.flush();
-    });
-
-    let answer = answers(port, HEALTHZ, HEALTHZ_TIMEOUT * 5);
-    assert!(matches!(answer, Err(ReadyError::Silent(_))), "{answer:?}");
-    server.join().unwrap();
+    }
 }
 
 /// SPKI z odpowiedzi jako klucz P-384 o stałej długości.

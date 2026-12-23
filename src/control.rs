@@ -3,13 +3,15 @@
 //! Każde dziecko nadzorcy ([`crate::supervisor`]) dostaje jako fd 0 swój koniec pary
 //! `AF_UNIX`/`SOCK_SEQPACKET`, a przez nią deskryptory (SCM_RIGHTS, `rustix`, bez `unsafe`):
 //!
-//! - [`Control::Start`] raz, zaraz po starcie: swoje nasłuchujące gniazdo TCP i swój koniec łącza
-//!   `serve` ↔ strażnik ([`crate::link`]);
+//! - [`Control::Start`] raz, zaraz po starcie: swoje nasłuchujące gniazda TCP (strażnik jedno,
+//!   `serve` gniazdo komórki i gniazdo sondy) i swój koniec łącza `serve` ↔ strażnik
+//!   ([`crate::link`]);
 //! - [`Control::Relink`] przy każdym restarcie drugiego dziecka: nowy koniec łącza. Stary koniec
 //!   dziecko zamyka; od śmierci drugiego dziecka widzi na nim koniec pliku.
 //!
 //! Wiadomość: `u8 wersja ‖ u8 rodzaj ‖ u64be generacja łącza`, dokładnie [`MESSAGE`] bajtów,
-//! i dokładnie tyle deskryptorów, ile niesie rodzaj. Odbiorca bierze deskryptory z
+//! i tyle deskryptorów, ile niesie rodzaj: [`Control::Start`] od jednego do [`MOST_LISTENERS`]
+//! gniazd nasłuchujących i na końcu łącze, [`Control::Relink`] samo łącze. Odbiorca bierze deskryptory z
 //! `MSG_CMSG_CLOEXEC` (nie przechodzą przez `exec`), odrzuca wiadomość uciętą (`MSG_TRUNC`,
 //! `MSG_CTRUNC`), o innej długości, wersji, rodzaju albo liczbie deskryptorów i sprawdza rodzaj
 //! każdego gniazda (`SO_TYPE`, `SO_DOMAIN`, `SO_ACCEPTCONN`). Odrzucone deskryptory zamyka.
@@ -34,17 +36,23 @@ pub const VERSION: u8 = 1;
 /// Długość każdej wiadomości: wersja, rodzaj, generacja.
 pub const MESSAGE: usize = 10;
 
+/// Najwięcej gniazd nasłuchujących w [`Control::Start`]: gniazdo komórki i gniazdo sondy `serve`.
+pub const MOST_LISTENERS: usize = 2;
+
+/// Najwięcej deskryptorów jednej wiadomości: [`Control::Start`] z [`MOST_LISTENERS`] i łączem.
+const MOST_DESCRIPTORS: usize = MOST_LISTENERS + 1;
+
 const START: u8 = 1;
 const RELINK: u8 = 2;
 
 /// Wiadomość nadzorcy do dziecka.
 #[derive(Debug)]
 pub enum Control {
-    /// Pierwsza wiadomość: nasłuchujące gniazdo dziecka i jego koniec łącza generacji
-    /// `generation`.
+    /// Pierwsza wiadomość: nasłuchujące gniazda dziecka, w kolejności dziecka (od jednego do
+    /// [`MOST_LISTENERS`]), i jego koniec łącza generacji `generation`.
     Start {
         generation: u64,
-        listener: OwnedFd,
+        listeners: Vec<OwnedFd>,
         link: OwnedFd,
     },
     /// Nowy koniec łącza generacji `generation`, po restarcie drugiego dziecka.
@@ -88,9 +96,19 @@ pub fn send(control: impl AsFd, message: Control) -> io::Result<()> {
     let (kind, generation, descriptors) = match &message {
         Control::Start {
             generation,
-            listener,
+            listeners,
             link,
-        } => (START, *generation, vec![listener.as_fd(), link.as_fd()]),
+        } => {
+            if listeners.is_empty() || listeners.len() > MOST_LISTENERS {
+                return Err(io::Error::other("a start with no room for its listeners"));
+            }
+            let descriptors = listeners
+                .iter()
+                .map(AsFd::as_fd)
+                .chain([link.as_fd()])
+                .collect();
+            (START, *generation, descriptors)
+        }
         Control::Relink { generation, link } => (RELINK, *generation, vec![link.as_fd()]),
     };
     let mut bytes = [0; MESSAGE];
@@ -98,7 +116,7 @@ pub fn send(control: impl AsFd, message: Control) -> io::Result<()> {
     bytes[1] = kind;
     bytes[2..].copy_from_slice(&generation.to_be_bytes());
 
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MOST_DESCRIPTORS))];
     let mut ancillary = SendAncillaryBuffer::new(&mut space);
     if !ancillary.push(SendAncillaryMessage::ScmRights(&descriptors)) {
         return Err(io::Error::other("no room for the descriptors"));
@@ -123,7 +141,7 @@ pub fn send(control: impl AsFd, message: Control) -> io::Result<()> {
 pub fn receive(control: impl AsFd) -> Result<Option<Control>, ControlError> {
     // O bajt dłużej: dłuższa wiadomość wychodzi jako ucięta albo o złej długości.
     let mut bytes = [0; MESSAGE + 1];
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MOST_DESCRIPTORS))];
     let mut ancillary = RecvAncillaryBuffer::new(&mut space);
     let received = rustix::net::recvmsg(
         control,
@@ -166,14 +184,16 @@ pub fn receive(control: impl AsFd) -> Result<Option<Control>, ControlError> {
     let count = descriptors.len();
     let mut descriptors = descriptors.into_iter();
     let message = match (kind, count) {
-        (START, 2) => {
-            let listener = descriptors.next().expect("two descriptors");
-            let link = descriptors.next().expect("two descriptors");
-            check_listener(listener.as_fd())?;
+        (START, 2..=MOST_DESCRIPTORS) => {
+            let listeners: Vec<OwnedFd> = descriptors.by_ref().take(count - 1).collect();
+            let link = descriptors.next().expect("a link after the listeners");
+            for listener in &listeners {
+                check_listener(listener.as_fd())?;
+            }
             check_link(link.as_fd())?;
             Control::Start {
                 generation,
-                listener,
+                listeners,
                 link,
             }
         }
@@ -270,16 +290,19 @@ mod tests {
     }
 
     #[test]
-    fn a_start_carries_the_listener_and_the_link() {
+    fn a_start_carries_the_listeners_and_the_link() {
         let (supervisor, child) = pair().unwrap();
         let (link, peer) = pair().unwrap();
-        let listener = listener();
-        let port = crate::server::bound_port(&listener).unwrap();
+        let (listener, probe) = (listener(), crate::server::bind_probe(0).unwrap().into());
+        let ports = [
+            crate::server::bound_port(&listener).unwrap(),
+            crate::server::bound_port(&probe).unwrap(),
+        ];
         send(
             &supervisor,
             Control::Start {
                 generation: 7,
-                listener,
+                listeners: vec![listener, probe],
                 link,
             },
         )
@@ -287,16 +310,21 @@ mod tests {
 
         let Some(Control::Start {
             generation,
-            listener,
+            listeners,
             link,
         }) = receive(&child).unwrap()
         else {
             panic!("not a start");
         };
         assert_eq!(generation, 7);
-        assert_eq!(crate::server::bound_port(&listener).unwrap(), port);
+        // Gniazda przyszły w kolejności nadzorcy.
+        let received: Vec<u16> = listeners
+            .iter()
+            .map(|listener| crate::server::bound_port(listener).unwrap())
+            .collect();
+        assert_eq!(received, ports);
         // Deskryptory przyszły z CLOEXEC.
-        for descriptor in [&listener, &link] {
+        for descriptor in listeners.iter().chain([&link]) {
             assert!(
                 rustix::io::fcntl_getfd(descriptor)
                     .unwrap()
@@ -333,7 +361,8 @@ mod tests {
     /// Wiadomość z bajtami `bytes` i deskryptorami `descriptors`, wysłana z pominięciem [`send`].
     fn raw(bytes: &[u8], descriptors: &[BorrowedFd<'_>]) -> Result<Option<Control>, ControlError> {
         let (supervisor, child) = pair().unwrap();
-        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
+        let mut space =
+            [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MOST_DESCRIPTORS + 1))];
         let mut ancillary = SendAncillaryBuffer::new(&mut space);
         assert!(ancillary.push(SendAncillaryMessage::ScmRights(descriptors)));
         rustix::net::sendmsg(
@@ -394,12 +423,29 @@ mod tests {
             raw(&message(RELINK), &[link, link]),
             Err(ControlError::Descriptors { kind: 2, count: 2 })
         ));
-        // Trzy deskryptory to odmowa: ucięta, gdy nie mieszczą się w miejscu na dwa, albo o złej
-        // liczbie, gdy miejsce od rustix ma zapas wyrównania (Linux x86_64: mieści trzy).
+        // Cztery deskryptory to odmowa: ucięta, gdy nie mieszczą się w miejscu na trzy, albo o złej
+        // liczbie, gdy miejsce od rustix ma zapas wyrównania.
         assert!(matches!(
-            raw(&message(START), &[listener, link, link]),
-            Err(ControlError::Truncated | ControlError::Descriptors { kind: 1, count: 3 })
+            raw(&message(START), &[listener, listener, listener, link]),
+            Err(ControlError::Truncated | ControlError::Descriptors { kind: 1, count: 4 })
         ));
+        // Nadzorca nie wysyła startu bez gniazd ani z więcej niż dwoma.
+        for count in [0, MOST_LISTENERS + 1] {
+            let listeners = (0..count).map(|_| self::listener()).collect();
+            let (supervisor, _child) = pair().unwrap();
+            assert!(
+                send(
+                    &supervisor,
+                    Control::Start {
+                        generation: 1,
+                        listeners,
+                        link: pair().unwrap().0,
+                    },
+                )
+                .is_err(),
+                "{count}"
+            );
+        }
     }
 
     #[test]
@@ -424,13 +470,19 @@ mod tests {
         .0;
 
         for not_a_listener in [file.as_fd(), stream.as_fd(), unbound.as_fd(), link.as_fd()] {
-            assert!(
-                matches!(
-                    raw(&message(START), &[not_a_listener, link.as_fd()]),
-                    Err(ControlError::Socket("listener"))
-                ),
-                "{not_a_listener:?}"
-            );
+            // Pierwsze albo drugie gniazdo startu.
+            for descriptors in [
+                [not_a_listener, link.as_fd()].to_vec(),
+                [listener.as_fd(), not_a_listener, link.as_fd()].to_vec(),
+            ] {
+                assert!(
+                    matches!(
+                        raw(&message(START), &descriptors),
+                        Err(ControlError::Socket("listener"))
+                    ),
+                    "{not_a_listener:?}"
+                );
+            }
         }
         for not_a_link in [file.as_fd(), listener.as_fd(), datagram.as_fd()] {
             assert!(

@@ -4,14 +4,14 @@
 //! - [`report`]: źródło raportu, czyli configfs-tsm jądra gościa (SEV-SNP i TDX) albo raport dev
 //!   bez TEE (localnet);
 //! - [`binding`]: klucz TLS tego uruchomienia i powiązanie raportu z nim;
-//! - [`server`]: `POST /quote`, `POST /secrets`, `GET /info` i `GET /healthz` przez HTTPS (tylko
-//!   Linux);
+//! - [`server`]: `POST /quote`, `POST /secrets` i `GET /info` przez HTTPS i sondy kubeleta
+//!   (`GET /started`, `GET /ready`) przez HTTP na porcie sondy (tylko Linux);
 //! - [`source`]: źródło połączenia, udziały połączeń i limit tempa na źródło;
 //! - [`rate`]: limit tempa raportów;
-//! - [`supervisor`]: nadzorca, który trzyma oba porty przez restarty dzieci `serve` i strażnika
-//!   (tylko Linux);
+//! - [`supervisor`]: nadzorca, który trzyma porty komórki, strażnika i sondy przez restarty dzieci
+//!   `serve` i strażnika (tylko Linux);
 //! - [`control`]: gniazdo sterujące nadzorca → dziecko z deskryptorami (tylko Linux);
-//! - [`ready`]: sonda operatora, czy porty trzymają procesy tego kontenera, a dzieci żyją;
+//! - [`ready`]: powody, dla których komórka nie jest gotowa;
 //! - [`link`]: ramki łącza `serve` ↔ strażnik;
 //! - [`guard_link`]: łącze ze strażnikiem po stronie `serve` (tylko Linux);
 //! - [`serve_link`]: łącze z `serve` po stronie strażnika (tylko Linux);
@@ -46,7 +46,14 @@ pub mod token;
 /// i sprawdza.
 pub const PORT: u16 = 8790;
 
-/// Port strażnika w podzie, poniżej 1024: proces najemcy bez `CAP_NET_BIND_SERVICE` nie zwiąże go
-/// nawet w przerwie (M7 przeglądu planu S4). Port komórki przechodzi poniżej 1024 razem
-/// z operatorem (K17 S5).
+/// Port strażnika w podzie, poniżej 1024 (M7 przeglądu planu S4; port komórki przechodzi poniżej
+/// 1024 razem z operatorem, K17 S5). Numer chroni dopiero z `ip_unprivileged_port_start = 1024`
+/// w podzie (K17 S5.6); do tego czasu pod może pozwalać procesom bez roota wiązać porty poniżej
+/// 1024 (`0` na localnecie), a port chroni to, że nadzorca wiąże go pierwszy i trzyma przez
+/// restarty dzieci.
 pub const GUARD_PORT: u16 = 791;
+
+/// Port sondy w podzie (dual-stack, jak [`PORT`]): `serve` odpowiada na nim sondom `httpGet`
+/// kubeleta bez TLS (`server::answer_probes`); ta sama stała co `ProbePort` w SDK Go, której
+/// kontener najemcy nie deklaruje. Chroni go to samo co [`GUARD_PORT`].
+pub const PROBE_PORT: u16 = 792;

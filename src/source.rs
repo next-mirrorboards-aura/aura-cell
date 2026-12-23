@@ -5,8 +5,9 @@
 //! jest więc „z poda” ([`Source::Pod`]), gdy którakolwiek strona to pętla zwrotna albo adres
 //! łącza lokalnego (`fe80::/10`, `169.254.0.0/16`), gdy adres nadawcy jest adresem, na który
 //! przyszło, albo gdy należy do adresów poda ([`PodAddresses`], z `/proc/net` przy starcie
-//! `serve`). Inne źródła liczy [`Source::Peer`]: IPv4 po adresie, IPv6 po prefiksie /64, bo jeden
-//! host ma zwykle całą sieć /64.
+//! `serve`). Inne źródła liczy po adresie IPv4 ([`Source::V4`]) albo IPv6 ([`Source::V6`]): na
+//! porcie komórki IPv6 po sieci /64, bo jeden host ma zwykle całą sieć /64 ([`Source::of`]); na
+//! porcie sondy po pełnym adresie ([`Source::of_probe`]).
 //!
 //! Każde źródło ma swój udział połączeń ([`Shares`], [`MAX_CONNECTIONS_PER_SOURCE`]) i swój limit
 //! tempa domeny sekretów ([`Rates`]): ani najemca, ani jeden obcy nie wyczerpie miejsc i żetonów
@@ -31,12 +32,12 @@ pub const MAX_RATED_SOURCES: usize = 4096;
 /// Źródło połączenia.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
-    /// Sam pod: najemca albo sonda.
+    /// Sam pod: najemca.
     Pod,
     /// Adres IPv4 spoza poda.
     V4(Ipv4Addr),
-    /// Prefiks /64 adresu IPv6 spoza poda.
-    V6([u8; 8]),
+    /// Adres IPv6 spoza poda: cały albo jego sieć /64 (reszta adresu zerami), zależnie od portu.
+    V6(Ipv6Addr),
 }
 
 /// Adresy interfejsów poda.
@@ -104,23 +105,47 @@ fn fib_trie(text: &str) -> impl Iterator<Item = Ipv4Addr> + '_ {
 }
 
 impl Source {
-    /// Źródło połączenia od `peer` na adres `local` w podzie o adresach `pod`.
+    /// Źródło połączenia od `peer` na adres `local` w podzie o adresach `pod`, na porcie komórki:
+    /// IPv6 po sieci /64, bo jeden host ma zwykle całą sieć /64.
     pub fn of(peer: SocketAddr, local: SocketAddr, pod: &PodAddresses) -> Source {
+        Source::classify(peer, local, pod, Ipv6Grain::Network)
+    }
+
+    /// Źródło połączenia na porcie sondy: IPv6 po pełnym adresie, bo węzeł, z którego pyta
+    /// kubelet, i jego pody mogą mieć wspólną sieć /64.
+    pub fn of_probe(peer: SocketAddr, local: SocketAddr, pod: &PodAddresses) -> Source {
+        Source::classify(peer, local, pod, Ipv6Grain::Address)
+    }
+
+    fn classify(
+        peer: SocketAddr,
+        local: SocketAddr,
+        pod: &PodAddresses,
+        grain: Ipv6Grain,
+    ) -> Source {
         let peer = peer.ip().to_canonical();
         let local = local.ip().to_canonical();
         let inside = |ip: IpAddr| ip.is_loopback() || link_local(ip);
         if inside(peer) || inside(local) || peer == local || pod.contains(peer) {
             return Source::Pod;
         }
-        match peer {
-            IpAddr::V4(ip) => Source::V4(ip),
-            IpAddr::V6(ip) => {
-                let mut prefix = [0; 8];
-                prefix.copy_from_slice(&ip.octets()[..8]);
-                Source::V6(prefix)
+        match (peer, grain) {
+            (IpAddr::V4(ip), _) => Source::V4(ip),
+            (IpAddr::V6(ip), Ipv6Grain::Address) => Source::V6(ip),
+            (IpAddr::V6(ip), Ipv6Grain::Network) => {
+                Source::V6(Ipv6Addr::from(u128::from(ip) & !u128::from(u64::MAX)))
             }
         }
     }
+}
+
+/// Ziarnistość źródła IPv6.
+#[derive(Clone, Copy)]
+enum Ipv6Grain {
+    /// Sieć /64.
+    Network,
+    /// Pełny adres.
+    Address,
 }
 
 fn link_local(ip: IpAddr) -> bool {
@@ -130,9 +155,12 @@ fn link_local(ip: IpAddr) -> bool {
     }
 }
 
-/// Liczniki połączeń na źródło.
-#[derive(Debug, Default)]
-pub struct Shares(Mutex<HashMap<Source, usize>>);
+/// Liczniki połączeń na źródło, najwyżej `most` naraz z jednego źródła.
+#[derive(Debug)]
+pub struct Shares {
+    most: usize,
+    counts: Mutex<HashMap<Source, usize>>,
+}
 
 /// Miejsce źródła; zwalnia się z końcem połączenia.
 #[derive(Debug)]
@@ -142,11 +170,20 @@ pub struct Share {
 }
 
 impl Shares {
-    /// Miejsce dla `source` albo `None`, gdy źródło ma już [`MAX_CONNECTIONS_PER_SOURCE`].
+    /// Liczniki z najwyżej `most` połączeniami naraz z jednego źródła: [`MAX_CONNECTIONS_PER_SOURCE`]
+    /// na porcie komórki, [`crate::server::MAX_PROBES_PER_SOURCE`] na porcie sondy.
+    pub fn new(most: usize) -> Shares {
+        Shares {
+            most,
+            counts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Miejsce dla `source` albo `None`, gdy źródło ma już `most` połączeń.
     pub fn take(self: &Arc<Self>, source: Source) -> Option<Share> {
-        let mut counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
         let count = counts.entry(source).or_default();
-        if *count >= MAX_CONNECTIONS_PER_SOURCE {
+        if *count >= self.most {
             return None;
         }
         *count += 1;
@@ -159,7 +196,11 @@ impl Shares {
 
 impl Drop for Share {
     fn drop(&mut self) {
-        let mut counts = self.shares.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut counts = self
+            .shares
+            .counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(count) = counts.get_mut(&self.source) {
             *count -= 1;
             if *count == 0 {
@@ -272,6 +313,37 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_counts_an_ipv6_peer_by_its_whole_address() {
+        let pod = PodAddresses::of(["2001:db8::5".parse().unwrap()]);
+        assert_eq!(
+            Source::of_probe(at("2001:db8:1:2::7"), at("2001:db8::5"), &pod),
+            Source::V6("2001:db8:1:2::7".parse().unwrap())
+        );
+        assert_ne!(
+            Source::of_probe(at("2001:db8:1:2::7"), at("2001:db8::5"), &pod),
+            Source::of_probe(at("2001:db8:1:2::8"), at("2001:db8::5"), &pod),
+        );
+        // Port komórki dalej liczy całą sieć /64 jako jedno źródło.
+        assert_eq!(
+            Source::of(at("2001:db8:1:2::7"), at("2001:db8::5"), &pod),
+            Source::V6("2001:db8:1:2::".parse().unwrap())
+        );
+        // IPv4 i sam pod tak samo na obu portach.
+        let v4 = PodAddresses::of(["10.0.0.5".parse().unwrap()]);
+        for (peer, local) in [("10.1.0.7", "10.0.0.5"), ("127.0.0.1", "10.0.0.5")] {
+            assert_eq!(
+                Source::of_probe(at(peer), at(local), &v4),
+                Source::of(at(peer), at(local), &v4),
+                "{peer}"
+            );
+        }
+        assert_eq!(
+            Source::of_probe(at("2001:db8::5"), at("2001:db8::5"), &pod),
+            Source::Pod
+        );
+    }
+
+    #[test]
     fn the_addresses_of_the_pod_come_from_proc() {
         let proc = tempfile::tempdir().unwrap();
         std::fs::create_dir(proc.path().join("net")).unwrap();
@@ -308,21 +380,22 @@ mod tests {
         assert_eq!(PodAddresses::read(proc.path()).unwrap().0.len(), 2);
     }
 
+    /// Udział na porcie komórki i mniejszy na porcie sondy (2).
     #[test]
     fn a_source_holds_at_most_its_share() {
-        let shares = Arc::new(Shares::default());
-        let one = Source::V4("10.1.0.7".parse().unwrap());
-        let held: Vec<Share> = (0..MAX_CONNECTIONS_PER_SOURCE)
-            .map(|_| shares.take(one).unwrap())
-            .collect();
-        assert!(shares.take(one).is_none());
-        assert!(shares.take(Source::Pod).is_some(), "another source");
-        drop(held);
-        assert!(shares.take(one).is_some(), "the share comes back");
-        assert!(
-            shares.0.lock().unwrap().is_empty(),
-            "an empty share is gone"
-        );
+        for most in [MAX_CONNECTIONS_PER_SOURCE, 2] {
+            let shares = Arc::new(Shares::new(most));
+            let one = Source::V4("10.1.0.7".parse().unwrap());
+            let held: Vec<Share> = (0..most).map(|_| shares.take(one).unwrap()).collect();
+            assert!(shares.take(one).is_none(), "{most}");
+            assert!(shares.take(Source::Pod).is_some(), "another source");
+            drop(held);
+            assert!(shares.take(one).is_some(), "the share comes back");
+            assert!(
+                shares.counts.lock().unwrap().is_empty(),
+                "an empty share is gone"
+            );
+        }
     }
 
     /// M-2 przeglądu kodu S4: jedno źródło nie wyczerpie żetonów drugiego.

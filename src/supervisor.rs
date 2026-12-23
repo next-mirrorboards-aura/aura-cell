@@ -1,13 +1,14 @@
 //! Nadzorca komórki: `aura-cell` bez argumentów (tylko Linux).
 //!
 //! Proces najemcy dzieli sieć poda. Gdy dziecko komórki pada, a jego port byłby wolny, najemca
-//! mógłby go zająć i odpowiadać jako komórka albo jako strażnik. Nadzorca wiąże więc oba porty
-//! sam ([`crate::server::bind`]) i trzyma je przez całe życie kontenera. Dzieci to ten sam plik
+//! mógłby go zająć i odpowiadać jako komórka, jako strażnik albo jako `serve` na porcie sondy.
+//! Nadzorca wiąże więc wszystkie trzy porty sam ([`crate::server::bind`],
+//! [`crate::server::bind_probe`]) i trzyma je przez całe życie kontenera. Dzieci to ten sam plik
 //! wykonywalny: `aura-cell serve` (raporty i sekrety) i `aura-cell guard` (strażnik). Nadzorca
 //! nie obsługuje żadnego połączenia i nie czyta łącza dzieci.
 //!
 //! Każde dziecko dostaje jako fd 0 swój koniec gniazda sterującego ([`crate::control`]), a przez
-//! nie swój listener i swój koniec łącza `serve` ↔ strażnik. Łącze jest jedno na parę dzieci
+//! nie swoje gniazda nasłuchujące i swój koniec łącza `serve` ↔ strażnik. Łącze jest jedno na parę dzieci
 //! (generacja): przy starcie dziecka nadzorca zakłada nową parę, daje jeden koniec nowemu
 //! dziecku, a drugi działającemu rodzeństwu ([`Control::Relink`]); gdy rodzeństwo nie działa,
 //! drugi koniec zamyka, więc nowe dziecko widzi od razu koniec łącza. Nadzorca nie trzyma
@@ -69,7 +70,7 @@ impl Backoff {
     }
 }
 
-/// Dziecko nadzorcy: program z argumentami, jawne środowisko i port, który nadzorca dla niego
+/// Dziecko nadzorcy: program z argumentami, jawne środowisko i porty, które nadzorca dla niego
 /// trzyma.
 #[derive(Debug)]
 pub struct Child {
@@ -79,8 +80,9 @@ pub struct Child {
     pub arguments: Vec<OsString>,
     /// Całe środowisko dziecka; nic poza tą listą nie przechodzi.
     pub environment: Vec<(OsString, OsString)>,
-    /// Nasłuchujące gniazdo dziecka.
-    pub listener: OwnedFd,
+    /// Nasłuchujące gniazda dziecka w jego kolejności: strażnik ma jedno, `serve` gniazdo komórki
+    /// i gniazdo sondy.
+    pub listeners: Vec<OwnedFd>,
 }
 
 /// Dziecko i jego stan.
@@ -276,7 +278,11 @@ fn spawn(child: &Child, generation: u64, link: OwnedFd) -> io::Result<(Pid, Owne
 
     let start = Control::Start {
         generation,
-        listener: child.listener.try_clone()?,
+        listeners: child
+            .listeners
+            .iter()
+            .map(OwnedFd::try_clone)
+            .collect::<io::Result<_>>()?,
         link,
     };
     if let Err(error) = control::send(&control, start) {
@@ -350,7 +356,7 @@ mod tests {
             program: PathBuf::from(program),
             arguments: Vec::new(),
             environment: Vec::new(),
-            listener: crate::server::bind(0).unwrap().into(),
+            listeners: vec![crate::server::bind(0).unwrap().into()],
         }
     }
 

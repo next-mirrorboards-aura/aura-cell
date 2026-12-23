@@ -16,9 +16,18 @@
 //! - `GET /info` daje `{"tee_platform", "protocol_version", "tls_public_key", "guard"}`;
 //!   `guard` to `null` bez łącza ze strażnikiem albo `{"generation", "stage"}` (stan `null`, zanim
 //!   strażnik go podał), bez powodu stanu (N2 przeglądu planu S4).
-//! - `GET /healthz` daje `ok`: `serve` odpowiada (sonda startu).
-//! - `GET /readyz` daje `ok`, gdy strażnik tego najmu ma klucz stanu (H1 przeglądu planu S4),
-//!   inaczej 503 (sonda gotowości).
+//!
+//! Sondom `httpGet` kubeleta `serve` odpowiada osobno, na porcie sondy, zwykłym HTTP/1.1 bez TLS
+//! ([`answer_probes`]):
+//! - `GET /started` ([`STARTED_PATH`]): 200 `ok`, gdy `serve` ma łącze ze strażnikiem, inaczej
+//!   503 [`NOT_STARTED`]; port sondy odpowiada dopiero, gdy serwer TLS przyjmuje połączenia;
+//! - `GET /ready` ([`READY_PATH`]): 200 `ok`, gdy strażnik tego najmu ma klucz stanu (H1 przeglądu
+//!   planu S4), inaczej 503 `the cell is not ready: <powód>` z listy ([`NotReady`]);
+//! - inne ścieżki 404, inne metody 405, nigdy 3xx (kubelet bierze 3xx za sukces).
+//!
+//! Rozmowy sondy nie zajmują miejsc [`MAX_CONNECTIONS`]: mają własny limit [`MAX_PROBES`],
+//! [`MAX_PROBES_PER_SOURCE`] na źródło i [`PROBE_CONNECTION`] na całość. Połączenia z samego poda
+//! ([`Source::Pod`]: najemca) port sondy zamyka od razu.
 //!
 //! Domena sekretów (`/quote` z `secrets` i `/secrets`) odmawia (403) źródłom z samego poda
 //! ([`Source::Pod`]: najemca, M6). Ma własny limit tempa na każde źródło ([`Rates`]), więc ani
@@ -33,8 +42,8 @@
 //! uzgodnienie TLS, żądanie z ciałem i odpowiedź. Połączenie, które sączy ciało, nie trzyma więc
 //! miejsca z [`MAX_CONNECTIONS`] dłużej. Jedno źródło (sam pod liczy się jako jedno) ma najwyżej
 //! [`crate::source::MAX_CONNECTIONS_PER_SOURCE`] połączeń naraz; kolejne zamyka od razu (M6).
-//! Sonda też łączy się z poda: najemca, który trzyma cały udział poda, robi komórkę NotReady,
-//! ale tylko swoją (L-1 przeglądu kodu S4, przyjęte: szkodzi sobie, nie nadawcy ani innym).
+//! Port sondy jest na adresach poda (kubelet łączy się z adresem poda), ale najemca nie zajmie
+//! jego miejsc, bo jego połączenia port sondy zamyka, zanim cokolwiek przeczyta.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -68,7 +77,7 @@ use crate::rate::{Bucket, REPORT_BURST, REPORTS_PER_SECOND};
 use crate::ready::NotReady;
 use crate::report::Reporter;
 use crate::secrets::{MAX_PACKAGE, Recipient};
-use crate::source::{PodAddresses, Rates, Shares, Source};
+use crate::source::{MAX_CONNECTIONS_PER_SOURCE, PodAddresses, Rates, Share, Shares, Source};
 
 /// Wersja protokołu w `/info`: 6 od najmu w `report_data`; 5 to `report_data` ze znacznikiem
 /// rodzaju bez najmu (FW-279), a 4 sidecar Go, który niósł nonce bez zmian.
@@ -86,6 +95,35 @@ pub const MAX_BODY: usize = 4096;
 /// Najdłuższe całe połączenie: raport idzie w ułamku sekundy, a TDX przez QGS w kilka sekund.
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Ścieżka sondy startu (`ProbeStartedPath` w SDK Go).
+pub const STARTED_PATH: &str = "/started";
+
+/// Ścieżka sondy gotowości (`ProbeReadyPath` w SDK Go).
+pub const READY_PATH: &str = "/ready";
+
+/// Ciało 200 obu sond.
+pub const PROBE_OK: &str = "ok";
+
+/// Ciało 503 sondy startu: `serve` nie ma łącza ze strażnikiem.
+pub const NOT_STARTED: &str = "the cell has not started: no guard";
+
+/// Przedrostek ciała 503 sondy gotowości; za nim idzie zdanie [`NotReady`].
+pub const NOT_READY: &str = "the cell is not ready: ";
+
+/// Najwięcej rozmów sondy naraz; kolejne `serve` zamyka od razu. Kubelet pyta jedną sondą
+/// naraz z każdego rodzaju; zapas jest na inne źródła niż kubelet.
+pub const MAX_PROBES: usize = 128;
+
+/// Najwięcej rozmów sondy naraz z jednego źródła ([`Source::of_probe`], IPv6 po pełnym adresie):
+/// kubelet to jedno źródło z dwiema sondami.
+pub const MAX_PROBES_PER_SOURCE: usize = 2;
+
+/// Najdłuższa rozmowa sondy: żądanie i odpowiedź; kubelet czeka najwyżej 2 s.
+pub const PROBE_CONNECTION: Duration = Duration::from_secs(1);
+
+/// Największy bufor żądania sondy (najmniejszy, jaki hyper przyjmuje).
+pub const PROBE_BUFFER: usize = 8192;
+
 /// Limity serwera: [`Limits::CELL`] w komórce, krótsze w testach.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -98,6 +136,10 @@ pub struct Limits {
     /// Czy domena sekretów przyjmuje źródła z samego poda: `false` w komórce, `true` tylko
     /// w testach, które mówią z pętli zwrotnej.
     pub pod_secrets: bool,
+    /// Czy port sondy przyjmuje źródła z samego poda: `false` w komórce, `true` tylko w testach,
+    /// które pytają z pętli zwrotnej (w buildzie testów `AURA_CELL_POD_PROBES`,
+    /// [`crate::config::pod_probes`]).
+    pub pod_probes: bool,
 }
 
 impl Limits {
@@ -107,6 +149,7 @@ impl Limits {
         reports_per_second: REPORTS_PER_SECOND,
         report_burst: REPORT_BURST,
         pod_secrets: false,
+        pod_probes: false,
     };
 }
 
@@ -165,6 +208,17 @@ pub fn inherited(socket: std::os::fd::OwnedFd, port: u16) -> io::Result<TcpListe
 /// to błąd, nie gniazdo jednej rodziny obok cudzego. Gniazdo nasłuchuje i blokuje; nigdy nie ma
 /// `SO_REUSEPORT`, więc nikt nie zwiąże portu obok niego.
 pub fn bind(port: u16) -> io::Result<socket2::Socket> {
+    bind_with(port, 1024)
+}
+
+/// Gniazdo sondy na `port`, jak [`bind`] (dual-stack, bez `SO_REUSEPORT`): kubelet łączy się
+/// z adresem poda ze `status.podIP`. Kolejka 16: kubelet ma dwie sondy.
+pub fn bind_probe(port: u16) -> io::Result<socket2::Socket> {
+    bind_with(port, 16)
+}
+
+/// [`bind`] z kolejką `backlog`.
+fn bind_with(port: u16, backlog: i32) -> io::Result<socket2::Socket> {
     let socket = match dual_stack(port) {
         Ok(socket) => socket,
         Err(error) if !no_ipv6(&error) => return Err(error),
@@ -177,9 +231,17 @@ pub fn bind(port: u16) -> io::Result<socket2::Socket> {
         }
     };
 
-    socket.listen(1024)?;
+    socket.listen(backlog)?;
 
     Ok(socket)
+}
+
+/// Gniazdo sondy na `port` w środowisku tokio: [`bind_probe`] bez blokowania.
+pub fn listen_probe(port: u16) -> io::Result<TcpListener> {
+    let socket = bind_probe(port)?;
+    socket.set_nonblocking(true)?;
+
+    TcpListener::from_std(socket.into())
 }
 
 /// Czy błąd gniazda IPv6 znaczy, że gość nie ma IPv6: jądro bez rodziny IPv6 albo z wyłączonym
@@ -265,16 +327,24 @@ struct Rules {
     pod_secrets: bool,
 }
 
-/// Obsługuje połączenia z `listener` w granicach `limits`, aż skończy się `shutdown`.
+/// Obsługuje połączenia z `listener` w granicach `limits` i sondy z `probe` ([`answer_probes`]),
+/// aż skończy się `shutdown`. Sondom odpowiada dopiero, gdy serwer TLS jest gotowy przyjmować
+/// połączenia: `ok` na `started` dowodzi, że TLS `serve` wstał.
 pub async fn serve(
     listener: TcpListener,
+    probe: TcpListener,
     cell: Arc<Cell>,
     limits: Limits,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), BindingError> {
     let acceptor = TlsAcceptor::from(Arc::new(cell.binding.server_config()?));
+    let _probes = Aborting(tokio::spawn(answer_probes(
+        probe,
+        Arc::clone(&cell),
+        ProbeSeats::new(limits.pod_probes),
+    )));
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let shares = Arc::new(Shares::default());
+    let shares = Arc::new(Shares::new(MAX_CONNECTIONS_PER_SOURCE));
     let now = Instant::now();
     let rules = Arc::new(Rules {
         reports: Bucket::new(limits.reports_per_second, limits.report_burst, now),
@@ -330,6 +400,134 @@ pub async fn serve(
     }
 }
 
+/// Zadanie, które kończy się razem z właścicielem.
+struct Aborting(tokio::task::JoinHandle<()>);
+
+impl Drop for Aborting {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Odpowiada sondom kubeleta na `probe` ([`probe_response`]). Połączenie z samego poda ([`Source::Pod`]:
+/// najemca, pętla zwrotna, adres łącza lokalnego) zamyka od razu: kubelet łączy się z adresu węzła
+/// na adres poda. Gdyby jakiś CNI wysyłał ruch kubeleta z adresu łącza lokalnego, komórka byłaby
+/// zawsze niegotowa: to bezpieczna porażka, którą widać od razu. Poza tym najwyżej
+/// [`MAX_PROBES`] rozmów naraz i [`MAX_PROBES_PER_SOURCE`] z jednego źródła (kolejne zamyka od
+/// razu), każda najwyżej [`PROBE_CONNECTION`].
+pub async fn answer_probes(probe: TcpListener, cell: Arc<Cell>, seats: ProbeSeats) {
+    loop {
+        let (stream, peer) = match probe.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                tracing::warn!(%error, "accept a probe");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let source = match stream.local_addr() {
+            Ok(local) => Source::of_probe(peer, local, &cell.pod),
+            Err(error) => {
+                tracing::debug!(%peer, %error, "the local address of a probe");
+                continue;
+            }
+        };
+        let seat = match seats.take(source) {
+            Ok(seat) => seat,
+            Err(refusal) => {
+                tracing::debug!(%peer, refusal, "a probe closed at once");
+                continue;
+            }
+        };
+        let cell = Arc::clone(&cell);
+        tokio::spawn(async move {
+            let _seat = seat;
+            let service = service_fn(move |request| {
+                std::future::ready(Ok::<_, Infallible>(probe_response(&cell, &request)))
+            });
+            let connection = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(PROBE_CONNECTION)
+                .keep_alive(false)
+                .max_buf_size(PROBE_BUFFER)
+                .serve_connection(TokioIo::new(stream), service);
+            match tokio::time::timeout(PROBE_CONNECTION, connection).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::debug!(%peer, %error, "a probe"),
+                Err(_) => tracing::debug!(%peer, "a probe timed out"),
+            }
+        });
+    }
+}
+
+/// Miejsca rozmów sondy: źródło z samego poda nie dostaje żadnego (chyba że `pod`, tylko
+/// w testach), jedno źródło najwyżej [`MAX_PROBES_PER_SOURCE`], wszystkie razem [`MAX_PROBES`].
+#[derive(Debug)]
+pub struct ProbeSeats {
+    pod: bool,
+    slots: Arc<Semaphore>,
+    shares: Arc<Shares>,
+}
+
+/// Miejsce jednej rozmowy sondy; zwalnia się z jej końcem.
+#[derive(Debug)]
+pub struct ProbeSeat {
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    _share: Share,
+}
+
+impl ProbeSeats {
+    /// Miejsca portu sondy; `pod` przyjmuje sam pod (tylko testy z pętli zwrotnej).
+    pub fn new(pod: bool) -> ProbeSeats {
+        ProbeSeats {
+            pod,
+            slots: Arc::new(Semaphore::new(MAX_PROBES)),
+            shares: Arc::new(Shares::new(MAX_PROBES_PER_SOURCE)),
+        }
+    }
+
+    /// Miejsce dla rozmowy ze źródła `source` albo powód odmowy (do dziennika).
+    pub fn take(&self, source: Source) -> Result<ProbeSeat, &'static str> {
+        if source == Source::Pod && !self.pod {
+            return Err("a probe from the pod");
+        }
+        let share = self
+            .shares
+            .take(source)
+            .ok_or("too many probes from one source")?;
+        let slot = Arc::clone(&self.slots)
+            .try_acquire_owned()
+            .map_err(|_| "too many probes")?;
+        Ok(ProbeSeat {
+            _slot: slot,
+            _share: share,
+        })
+    }
+}
+
+/// Odpowiedź na żądanie sondy: [`STARTED_PATH`] i [`READY_PATH`] tylko `GET`, ciała żądania nie
+/// czyta. 200 [`PROBE_OK`], 503 ze zdaniem z listy, 404 albo 405; nigdy 3xx.
+fn probe_response<B>(cell: &Cell, request: &Request<B>) -> Response<Full<Bytes>> {
+    match (request.uri().path(), request.method()) {
+        (STARTED_PATH, &Method::GET) => match cell.inbox.link.state().borrow().is_some() {
+            true => text(StatusCode::OK, PROBE_OK),
+            false => text(StatusCode::SERVICE_UNAVAILABLE, NOT_STARTED),
+        },
+        (READY_PATH, &Method::GET) => match cell.inbox.readiness(&cell.lease) {
+            Ok(()) => text(StatusCode::OK, PROBE_OK),
+            Err(why) => respond(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "text/plain; charset=utf-8",
+                Bytes::from(format!("{NOT_READY}{why}")),
+            ),
+        },
+        (STARTED_PATH | READY_PATH, _) => {
+            text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+        }
+        _ => text(StatusCode::NOT_FOUND, "not found"),
+    }
+}
+
 /// Jedno połączenie: uzgodnienie TLS najwyżej [`HANDSHAKE_TIMEOUT`], potem jedno żądanie.
 async fn connect(
     acceptor: TlsAcceptor,
@@ -364,9 +562,7 @@ async fn handle(
         ("/quote", &Method::POST) => quote(&cell, &rules, source, request).await,
         ("/secrets", &Method::POST) => secrets(&cell, &rules, source, request).await,
         ("/info", &Method::GET) => info(&cell),
-        ("/healthz", &Method::GET) => text(StatusCode::OK, "ok"),
-        ("/readyz", &Method::GET) => readyz(&cell),
-        ("/quote" | "/secrets" | "/info" | "/healthz" | "/readyz", _) => {
+        ("/quote" | "/secrets" | "/info", _) => {
             text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         }
         _ => text(StatusCode::NOT_FOUND, "not found"),
@@ -633,15 +829,6 @@ fn info(cell: &Cell) -> Response<Full<Bytes>> {
     })
 }
 
-/// Gotowość: strażnik tego najmu ma klucz stanu (H1 przeglądu planu S4); bez niego 503 z powodem
-/// ([`NotReady`]), który czyta sonda gotowości.
-fn readyz(cell: &Cell) -> Response<Full<Bytes>> {
-    match cell.inbox.readiness(&cell.lease) {
-        Ok(()) => text(StatusCode::OK, "ok"),
-        Err(why) => not_ready(why),
-    }
-}
-
 /// Nazwana odmowa: `<kod>` albo `<kod>: <szczegół>`.
 fn refused(status: StatusCode, code: &'static str, detail: &str) -> Response<Full<Bytes>> {
     let message = if detail.is_empty() {
@@ -681,6 +868,42 @@ fn respond(status: StatusCode, content_type: &'static str, body: Bytes) -> Respo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Port sondy: sam pod nie dostaje miejsca, jedno źródło najwyżej [`MAX_PROBES_PER_SOURCE`],
+    /// wszystkie razem [`MAX_PROBES`]; miejsca wracają z końcem rozmowy.
+    #[test]
+    fn the_probe_port_seats_few_and_never_the_pod() {
+        let seats = ProbeSeats::new(false);
+        assert_eq!(seats.take(Source::Pod).unwrap_err(), "a probe from the pod");
+
+        let source = |n: u8| Source::V4(Ipv4Addr::new(10, 0, 0, n));
+        let first: Vec<ProbeSeat> = (0..MAX_PROBES_PER_SOURCE)
+            .map(|_| seats.take(source(1)).unwrap())
+            .collect();
+        assert_eq!(
+            seats.take(source(1)).unwrap_err(),
+            "too many probes from one source"
+        );
+        // Wszystkie razem 128: 64 źródła po 2 miejsca, w tym pierwsze.
+        let mut held = first;
+        for n in 2..=64 {
+            for _ in 0..MAX_PROBES_PER_SOURCE {
+                held.push(seats.take(source(n)).unwrap());
+            }
+        }
+        assert_eq!(held.len(), 128);
+        assert_eq!(seats.take(source(200)).unwrap_err(), "too many probes");
+        drop(held);
+        assert!(seats.take(source(1)).is_ok(), "the seats come back");
+
+        // W testach z pętli zwrotnej sam pod dostaje miejsce, w tych samych granicach.
+        let seats = ProbeSeats::new(true);
+        let pod: Vec<ProbeSeat> = (0..MAX_PROBES_PER_SOURCE)
+            .map(|_| seats.take(Source::Pod).unwrap())
+            .collect();
+        assert!(seats.take(Source::Pod).is_err());
+        drop(pod);
+    }
 
     #[test]
     fn only_a_guest_without_ipv6_falls_back_to_ipv4() {

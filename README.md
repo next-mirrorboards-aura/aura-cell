@@ -57,8 +57,9 @@ którego nazwa jest skrótem tego najmu.
 - `GET /info` daje `{"tee_platform", "protocol_version": "6", "tls_public_key", "guard"}`;
   `guard` to `null` bez łącza ze strażnikiem albo `{"generation", "stage"}` bez powodu stanu.
   Najmu nie podaje.
-- `GET /healthz` daje `ok`, gdy `serve` odpowiada; `GET /readyz` daje `ok`, gdy strażnik tego
-  najmu ma klucz stanu, inaczej 503.
+
+Sondy kubeleta nie idą przez TLS: `serve` odpowiada im zwykłym HTTP na porcie sondy 792 (niżej
+„Sonda”).
 
 Klucz oferty (HPKE) trzyma `serve` i należy do jednej generacji łącza ze strażnikiem: ginie
 z końcem łącza, więc pakiet zapieczętowany przed restartem strażnika nie otworzy się u nowego
@@ -84,8 +85,7 @@ Limity:
 - połączenie niesie jedno żądanie (bez keep-alive), więc połączenie, które sączy ciało, nie
   trzyma miejsca dłużej;
 - połączeń naraz jest najwyżej 64, z jednego źródła 16 (sam pod to jedno źródło), więc najemca
-  nie zajmie miejsc nadawcy sekretów. Sonda też łączy się z poda: najemca, który trzyma cały
-  udział poda, robi NotReady tylko swoją komórkę;
+  nie zajmie miejsc nadawcy sekretów;
 - raportów jest najwyżej 4 na sekundę, z zapasem 8 naraz. PSP (SNP) i QGS (TDX) są wspólne dla
   wszystkich maszyn hosta, więc najemca nie może zasypać ich raportami przez `localhost`.
 
@@ -107,7 +107,7 @@ najemcę tego samego providera, nie przejdzie.
 Granica: najem wiąże raport z najmem wobec najemcy i każdego, kto przekazuje raport, ale nie wobec
 providera. Provider ustawia `AURA_CELL_LEASE` i bez polityki agenta Kata może wejść do kontenera
 komórki. Zanim weryfikator przyjmie pierwszy raport SNP albo TDX, najem i polityka agenta (przypięte
-`AURA_CELL_LEASE`, zakaz exec i copy do aura-cell, jawne pozwolenie na sondę) idą do initdata poda,
+`AURA_CELL_LEASE`, zakaz exec i copy do aura-cell) idą do initdata poda,
 a weryfikator sprawdza HOSTDATA (SNP) albo MRCONFIGID (TDX) względem initdata, które sam odtwarza
 z najmu (open.typ w aura-spec). Do tego czasu raporty SNP i TDX są odrzucane.
 
@@ -131,15 +131,17 @@ nazwy certyfikatu nie sprawdza. Dlatego certyfikat nie kończy się nigdy (`notA
 Kod komórki działa tylko na Linuksie (gniazda `SOCK_SEQPACKET`, `prctl`, `/proc`). Na innym
 systemie `aura-cell` kończy się od razu błędem.
 
-`aura-cell` bez argumentów to nadzorca, PID 1 kontenera. Najpierw czyta ustawienia (porty, najem,
-źródło raportów, środowisko strażnika i całą jego konfigurację, tak jak przeczyta ją strażnik):
-zła konfiguracja kończy start od razu błędem, zanim komórka zajmie porty. Potem wiąże port komórki 8790 (jak wyżej) i port strażnika 791 i trzyma oba
-gniazda przez całe życie kontenera. Dzieci to ten sam plik wykonywalny: `aura-cell serve` podaje
-raporty, a `aura-cell guard` to strażnik. Bez nadzorcy port byłby wolny od awarii dziecka do
-restartu kontenera przez kubelet, a proces najemcy, który dzieli sieć poda, mógłby go wtedy zająć
-i odpowiadać jako komórka albo jako strażnik. Port strażnika jest poniżej 1024, więc proces bez
-`CAP_NET_BIND_SERVICE` nie zwiąże go nawet wtedy; port komórki przejdzie poniżej 1024 razem
-z operatorem (K17 S5).
+`aura-cell` bez argumentów to nadzorca, PID 1 kontenera. Pierwszy krok to porty: wiąże port
+komórki 8790 (jak wyżej), port strażnika 791 i port sondy 792, wszystkie na `[::]` dual-stack bez
+`SO_REUSEPORT`, i trzyma te gniazda przez całe życie kontenera; nieudane wiązanie kończy start.
+Potem czyta ustawienia (najem, źródło raportów, środowisko strażnika i całą jego konfigurację, tak
+jak przeczyta ją strażnik): zła konfiguracja kończy start błędem bez dziecka. Dzieci to ten sam
+plik wykonywalny: `aura-cell serve` podaje raporty i odpowiada sondom (dostaje gniazdo komórki
+i gniazdo sondy), a `aura-cell guard` to strażnik. Bez nadzorcy port byłby wolny od awarii dziecka
+do restartu kontenera przez kubelet, a proces najemcy, który dzieli sieć poda, mógłby go wtedy
+zająć i odpowiadać jako komórka, jako strażnik albo jako `serve` sondom. Numer poniżej 1024 sam
+tego nie zabrania, dopóki pod pozwala procesom bez roota wiązać takie porty
+(`net.ipv4.ip_unprivileged_port_start = 0`, tak jest na localnecie; `1024` przychodzi w K17 S5.6).
 
 `aura-cell guard` to strażnik aury (crate `aura-guard`, AF-Q278) w jednej binarce z komórką.
 Konfigurację czyta ze swojego środowiska, wywołania przyjmuje na listenerze od nadzorcy, a klucz
@@ -189,34 +191,43 @@ klient i tak przypina klucz z raportu do swojego nonce. Gdy pada sam nadzorca, k
 restartuje kubelet i okno zostaje jak bez nadzorcy, ale nadzorca nie przyjmuje żadnego wejścia
 z sieci.
 
-`AURA_CELL_PORT` i `AURA_CELL_GUARD_PORT` zmieniają porty tylko w buildzie testów
-(`debug_assertions`): mierzony obraz (`--release`) zawsze słucha na 8790 i 791, więc ani operator,
-ani provider nie przesunie portu strażnika, który potem zająłby najemca. `0` to port od systemu, zgłoszony w wierszu `holding the ports` (pola `port`
-i `guard_port`): nadzorca wiąże go od razu i podaje dzieciom, więc test nadzorcy nie trzyma
-numeru portu, którego nikt nie związał. `serve` i sonda `ready` przy `0` odmawiają: port zna tylko
-nadzorca.
+`AURA_CELL_PORT`, `AURA_CELL_GUARD_PORT` i `AURA_CELL_PROBE_PORT` zmieniają porty tylko w buildzie
+testów (`debug_assertions`): mierzony obraz (`--release`) zawsze słucha na 8790, 791 i 792, więc ani
+operator, ani provider nie przesunie portu, który potem zająłby najemca. `0` to port od systemu,
+zgłoszony w wierszu `holding the ports` (pola `port`, `guard_port` i `probe_port`): nadzorca wiąże
+go od razu i podaje dzieciom, więc test nadzorcy nie trzyma numeru portu, którego nikt nie związał.
+`serve` przy `0` odmawia: port zna tylko nadzorca. Tak samo tylko w buildzie testów
+`AURA_CELL_POD_PROBES=1` pozwala pytać port sondy z pętli zwrotnej.
 
 ## Sonda
 
-`aura-cell started` (sonda startu) sprawdza cztery rzeczy:
-- każde gniazdo, które nasłuchuje na porcie komórki albo strażnika (z `/proc/net/tcp`
-  i `/proc/net/tcp6`), jest wśród deskryptorów procesów tego kontenera z `/proc`. Nie wystarcza,
-  że ktoś na porcie odpowiada: kontener najemcy dzieli sieć poda (AF-Q218 P5) i mógłby słuchać na
-  porcie zamiast komórki albo obok niej w drugiej rodzinie adresów (`[::]:8790`
-  z `IPV6_V6ONLY`);
-- oba gniazda trzyma PID 1 (`/proc/1/fd`);
-- są oboje dzieci: dziecko PID 1 z argumentami dokładnie `<program PID 1> serve` albo
-  `<program PID 1> guard`. Dzieci nie dają się zrzucić, więc ich `exe` i `fd` czyta tylko proces
-  z `CAP_SYS_PTRACE`, a kontener komórki nie ma żadnej capability: sonda czyta u dzieci tylko
-  `stat` i `cmdline`. Sama sonda to też aura-cell, ale nie dziecko PID 1;
-- `serve` przechodzi pełne uzgodnienie TLS i odpowiada `200` na `GET /healthz`, każdy krok
-  w 400 ms. Kolejka gniazda nadzorcy przyjmuje TCP także w przerwie, więc samo połączenie niczego
-  nie dowodzi.
+Sondy kubeleta to `httpGet` na port sondy 792 na adresie poda (`status.podIP`), bez exec: start
+procesu sondy w kontenerze przez runc przy CPU `100m` i dławieniu cgroup nie mieścił się w limicie
+kubeleta. Odpowiada `serve`, zwykłym HTTP/1.1, w osobnym zadaniu z własnymi limitami:
+- `GET /started` (sonda startu): 200 `ok`, gdy `serve` ma łącze ze strażnikiem, inaczej 503
+  `the cell has not started: no guard`. Port sondy odpowiada dopiero, gdy `serve` zbudował serwer
+  TLS i jego pętla przyjmuje połączenia, więc `ok` dowodzi też, że TLS `serve` wstał. Kolejka
+  gniazda nadzorcy przyjmuje TCP także w przerwie dziecka, ale nikt na nim nie odpowiada, więc
+  sonda kończy się limitem kubeleta, a nie sukcesem. Śmierć strażnika to koniec łącza u `serve`
+  (503), a nowe łącze od nadzorcy znowu 200;
+- `GET /ready` (sonda gotowości): 200 `ok`, gdy strażnik tego najmu ma klucz stanu, a wiązanie
+  usługi wskazuje tego strażnika, inaczej 503
+  `the cell is not ready: <powód>` z zamkniętej listy (np. `the guard holds no state key`), bez
+  końca wiersza. W przerwie dziecka i przed dostawą klucza komórka jest więc NotReady i brama nie
+  kieruje do niej ruchu, a sonda startu nie zabija komórki, która czeka na nadawcę;
+- inne ścieżki 404, inne metody 405, nigdy 3xx (kubelet bierze 3xx za sukces). Ciała żądania
+  `serve` nie czyta.
 
-`aura-cell ready` (sonda gotowości) sprawdza to samo i do tego odpowiedź `200` na `GET /readyz`:
-strażnik tego najmu ma klucz stanu. W przerwie dziecka i przed dostawą klucza komórka jest więc
-NotReady i brama nie kieruje do niej ruchu, a sonda startu nie zabija komórki, która czeka na
-nadawcę.
+Limity portu sondy: najwyżej 128 rozmów naraz i 2 z jednego źródła (kolejne `serve` zamyka od
+razu; źródło to adres IPv4 albo pełny adres IPv6, nie sieć /64 jak na porcie komórki),
+bufor żądania 8 KiB, nagłówki i cała rozmowa najwyżej 1 s, bez keep-alive. Rozmowy sondy nie
+zajmują miejsc ruchu TLS. Połączenia z samego poda (pętla zwrotna, adres łącza lokalnego, adres
+poda: najemca) port sondy zamyka od razu, zanim cokolwiek przeczyta: kubelet łączy się z adresu
+węzła. Gdyby jakiś CNI wysyłał ruch kubeleta z adresu łącza lokalnego, komórka byłaby zawsze
+niegotowa: to bezpieczna porażka, widoczna od razu.
+
+Wynik sondy mówi kubeletowi, kiedy kierować ruch, i nie jest dowodem tożsamości komórki: dowodem
+jest raport atestacji. Operator wymaga dwóch kolejnych sukcesów sondy gotowości.
 
 `Ready` znaczy „strażnik odpowiada”, a nie „usługa obsługuje”. Strażnik w stanie `starting`
 i `refusing` też jest gotowy: na każde wywołanie odpowiada nazwaną odmową, a NotReady ukryłoby ją
@@ -300,18 +311,21 @@ Włączy go decyzja o publikacji.
 
 ## Testy
 
-`cargo test`: configfs-tsm na atrapie jądra, sonda na atrapie `/proc`, wiadomości sterujące
+`cargo test`: configfs-tsm na atrapie jądra, wiadomości sterujące
 (odrzucenia, `CLOEXEC`, rodzaje gniazd, nadzorca bez czekania na dziecko), nadzorca jako proces
-na Linuksie (oba porty zajęte dla każdej rodziny adresów i `SO_REUSEPORT` przez całą przerwę po
+na Linuksie (porty zajęte dla każdej rodziny adresów i `SO_REUSEPORT` przez całą przerwę po
 SIGKILL dziecka, połączenie z przerwy obsłużone, drugie dziecko nietknięte z łączem nowej
 generacji, przerwy rosnące przy szybkich awariach, `oom_score_adj` i nieczytelne środowisko dzieci,
-sonda startu, zła konfiguracja strażnika), łącze na Linuksie po obu stronach (stan, odpowiedź
+sonda startu i gotowości, port sondy bez `serve` milczy, zła konfiguracja strażnika), port sondy
+(obie ścieżki i ich zdania, 404 i 405, żadnej odpowiedzi 3xx, sam pod zamknięty, limity, sonda
+startu po końcu łącza i po nowym łączu),
+łącze na Linuksie po obu stronach (stan, odpowiedź
 po id, koniec łącza, nowa generacja, każdy wynik dostawy strażnika), klucze ofert (jeden pakiet,
 generacja, czas życia, prawdziwe pakiety SDK), serwer przez prawdziwy TLS na Linuksie
 z klientem, który przypina klucz jak weryfikator, z domeną sekretów na atrapie strażnika
 i atrapie klucza oferty, droga klucza stanu przez prawdziwy pakiet, `serve` i strażnika aury
 (dowód trzymania klucza, stan w `/info`, powtórka, drugi pakiet), oraz `report_data` z najmami
-wektorów znanych FW-279 z SDK aury. `tests/recipe.rs` sprawdza skrypty przepisu bez Dockera na
-prawdziwych repozytoriach git (klon w commicie z `image/sources`, odmowa innego i niepełnego
-commitu, `check.sh` na checkoutach i migawce, drzewo budowy z samych źródeł i jego odmowy). Obie
-budowy obrazu przepisem sprawdza krok `e2e-cell-image` heavy.
+wektorów znanych FW-279 z SDK aury. `tests/recipe.rs` sprawdza skrypty przepisu bez
+Dockera na prawdziwych repozytoriach git (klon w commicie z `image/sources`, odmowa innego
+i niepełnego commitu, `check.sh` na checkoutach i migawce, drzewo budowy z samych źródeł i jego
+odmowy). Obie budowy obrazu przepisem sprawdza krok `e2e-cell-image` heavy.
