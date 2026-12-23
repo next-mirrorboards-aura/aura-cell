@@ -113,7 +113,7 @@ mod cell {
                 .chain([config::guard_listen(guard_port)]),
         ))?;
         // Katalog pliku tokenu w wolumenie tokenu zakłada nadzorca, zanim strażnik wstanie.
-        aura_cell::token::prepare(&guard_config.token_file)?;
+        aura_cell::token::prepare(&guard_config.common.token_file)?;
         let program = std::env::current_exe()?;
         guard_environment.push(config::guard_listen(guard_port));
 
