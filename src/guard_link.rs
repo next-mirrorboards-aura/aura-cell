@@ -1,8 +1,8 @@
 //! Łącze ze strażnikiem po stronie `serve` (tylko Linux).
 //!
-//! `serve` dostaje od nadzorcy koniec łącza każdej generacji ([`crate::control`]) i podaje go
-//! [`GuardLink::relink`]. Ramki strażnika ([`crate::link`]) czyta wątek z blokującym `recv`
-//! (rejestracja deskryptora w tokio wymaga `unsafe`): [`Ready`] trafia do stanu
+//! `serve` przyjmuje połączenia strażnika po jednym ([`crate::handover::give`]) i każde prowadzi do
+//! końca w [`GuardLink::follow`]: jego wątek czyta ramki strażnika ([`crate::link`]) blokującym
+//! `recv` (rejestracja deskryptora w tokio wymaga `unsafe`). [`Ready`] trafia do stanu
 //! ([`GuardLink::state`]), a [`Answer`] do dostawy o tym samym id. Koniec łącza (strażnik padł)
 //! to od razu stan bez strażnika i koniec każdej dostawy w locie.
 //!
@@ -13,12 +13,11 @@
 //! klucza (M2 i M5 przeglądu planu S4).
 
 use std::collections::HashMap;
-use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rustix::net::{RecvFlags, SendFlags, Shutdown};
+use rustix::net::{RecvFlags, SendFlags};
 use thiserror::Error;
 use tokio::sync::{oneshot, watch};
 
@@ -30,7 +29,7 @@ pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 /// Łącze bieżącej generacji i ostatni stan, który strażnik na nim wypchnął.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Linked {
-    /// Generacja łącza od nadzorcy.
+    /// Numer połączenia strażnika w tym `serve`, od 1.
     pub generation: u64,
     /// Ostatni [`Ready`] strażnika tej generacji; `None`, zanim go wypchnął.
     pub ready: Option<Ready>,
@@ -80,33 +79,30 @@ impl GuardLink {
         self.state.subscribe()
     }
 
-    /// Łącze generacji `generation`: zastępuje poprzednie (to zamyka i kończy jego dostawy).
-    pub fn relink(self: &Arc<Self>, generation: u64, link: OwnedFd) -> io::Result<()> {
+    /// Prowadzi łącze generacji `generation` do jego końca: czyta ramki strażnika i przez ten czas
+    /// daje mu dostawy. Wołane po kolei, z jednego wątku.
+    pub fn follow(&self, generation: u64, link: OwnedFd) {
         let link = Arc::new(link);
         let pending = Pending::default();
-        let previous = self
-            .current
-            .lock()
-            .expect("the link lock is not poisoned")
-            .replace(Current {
-                generation,
-                link: Arc::clone(&link),
-                pending: Arc::clone(&pending),
-            });
-        if let Some(previous) = previous {
-            // Budzi wątek starego łącza, jeśli strażnik po drugiej stronie jeszcze go trzyma.
-            let _ = rustix::net::shutdown(&*previous.link, Shutdown::Both);
-        }
+        *self.current.lock().expect("the link lock is not poisoned") = Some(Current {
+            generation,
+            link: Arc::clone(&link),
+            pending: Arc::clone(&pending),
+        });
         self.state.send_replace(Some(Linked {
             generation,
             ready: None,
         }));
+        self.read(generation, &link, &pending);
 
-        let this = Arc::clone(self);
-        std::thread::Builder::new()
-            .name(format!("link-{generation}"))
-            .spawn(move || this.read(generation, &link, &pending))?;
-        Ok(())
+        tracing::info!(generation, "the link to the guard ended");
+        *self.current.lock().expect("the link lock is not poisoned") = None;
+        self.state.send_replace(None);
+        // Dostawy w locie kończą się wynikiem nieznanym.
+        pending
+            .lock()
+            .expect("the pending lock is not poisoned")
+            .clear();
     }
 
     /// Czyta ramki łącza `generation` do jego końca.
@@ -141,32 +137,14 @@ impl GuardLink {
                     }
                 }
                 Ok(ToServe::Ready(ready)) => {
-                    self.state.send_if_modified(|state| match state {
-                        Some(linked) if linked.generation == generation => {
-                            linked.ready = Some(*ready);
-                            true
-                        }
-                        _ => false,
-                    });
+                    self.state.send_replace(Some(Linked {
+                        generation,
+                        ready: Some(*ready),
+                    }));
                 }
                 Err(error) => tracing::error!(generation, %error, "a frame from the guard"),
             }
         }
-
-        tracing::info!(generation, "the link to the guard ended");
-        let mut current = self.current.lock().expect("the link lock is not poisoned");
-        if current
-            .as_ref()
-            .is_some_and(|current| current.generation == generation)
-        {
-            *current = None;
-            self.state.send_replace(None);
-        }
-        // Dostawy w locie kończą się wynikiem nieznanym.
-        pending
-            .lock()
-            .expect("the pending lock is not poisoned")
-            .clear();
     }
 
     /// Podaje strażnikowi generacji `generation` dostawę `deliver` (jej id nadaje łącze) i czeka
@@ -290,6 +268,12 @@ mod tests {
         })
     }
 
+    /// Prowadzi łącze generacji `generation` w swoim wątku, jak `serve`.
+    fn follow(link: &Arc<GuardLink>, generation: u64, end: OwnedFd) -> std::thread::JoinHandle<()> {
+        let link = Arc::clone(link);
+        std::thread::spawn(move || link.follow(generation, end))
+    }
+
     async fn ready_of(state: &mut watch::Receiver<Option<Linked>>, generation: u64) -> Ready {
         let linked = state
             .wait_for(|linked| {
@@ -322,7 +306,7 @@ mod tests {
             },
             None,
         );
-        link.relink(1, serve).unwrap();
+        follow(&link, 1, serve);
         assert_eq!(
             ready_of(&mut state, 1).await.stage,
             GuardStage::AwaitingSecrets
@@ -341,6 +325,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_answer_to_another_delivery_leaves_the_outcome_unknown() {
         let link = Arc::new(GuardLink::default());
+        let mut state = link.state();
         let (serve, other) = crate::control::pair().unwrap();
         let _answering = guard(
             other,
@@ -352,7 +337,8 @@ mod tests {
             },
             Some(FrameId([7; 16])),
         );
-        link.relink(1, serve).unwrap();
+        follow(&link, 1, serve);
+        state.wait_for(Option::is_some).await.unwrap();
         assert_eq!(link.deliver(1, deliver()).await, Err(LinkFailure::Unknown));
     }
 
@@ -371,7 +357,7 @@ mod tests {
             let mut buffer = [0; MAX_FRAME];
             rustix::net::recv(&other, &mut buffer, RecvFlags::empty()).unwrap();
         });
-        link.relink(1, serve).unwrap();
+        follow(&link, 1, serve);
         ready_of(&mut state, 1).await;
 
         let started = tokio::time::Instant::now();
@@ -388,55 +374,12 @@ mod tests {
         // Nowe łącze: nowa generacja, która nie bierze dostawy poprzedniej.
         let (serve, other) = crate::control::pair().unwrap();
         let _answering = guard(other, |_| Some(Outcome::Accepted { held: [3; 32] }), None);
-        link.relink(2, serve).unwrap();
+        follow(&link, 2, serve);
         ready_of(&mut state, 2).await;
         assert_eq!(link.deliver(1, deliver()).await, Err(LinkFailure::NoGuard));
         assert_eq!(
             link.deliver(2, deliver()).await,
             Ok(Outcome::Accepted { held: [3; 32] })
-        );
-    }
-
-    /// Nowe łącze zamyka stare: dostawa w locie na starym kończy się od razu wynikiem nieznanym,
-    /// a późny stan ze starego łącza nie nadpisuje nowej generacji.
-    #[tokio::test]
-    async fn a_new_link_ends_the_old_one() {
-        let link = Arc::new(GuardLink::default());
-        let mut state = link.state();
-        let (serve, old) = crate::control::pair().unwrap();
-        link.relink(1, serve).unwrap();
-        let delivering = {
-            let link = Arc::clone(&link);
-            tokio::spawn(async move { link.deliver(1, deliver()).await })
-        };
-        let mut buffer = [0; MAX_FRAME];
-        let old = tokio::task::spawn_blocking(move || {
-            rustix::net::recv(&old, &mut buffer, RecvFlags::empty()).unwrap();
-            old
-        })
-        .await
-        .unwrap();
-
-        let started = tokio::time::Instant::now();
-        let (serve, _new) = crate::control::pair().unwrap();
-        link.relink(2, serve).unwrap();
-        assert_eq!(delivering.await.unwrap(), Err(LinkFailure::Unknown));
-        assert!(
-            started.elapsed() < ANSWER_TIMEOUT,
-            "{:?}",
-            started.elapsed()
-        );
-
-        // Stary koniec: odczyt po zamknięciu przez `serve` to koniec, zapis już nie dochodzi.
-        let frame = link::encode_to_serve(&ToServe::Ready(Box::new(ready(GuardStage::Serving))));
-        let _ = rustix::net::send(&old, &frame, SendFlags::NOSIGNAL);
-        tokio::task::yield_now().await;
-        assert_eq!(
-            *state.borrow_and_update(),
-            Some(Linked {
-                generation: 2,
-                ready: None
-            })
         );
     }
 
@@ -446,7 +389,7 @@ mod tests {
         let link = Arc::new(GuardLink::default());
         let mut state = link.state();
         let (serve, other) = crate::control::pair().unwrap();
-        link.relink(3, serve).unwrap();
+        follow(&link, 3, serve);
         for frame in [&[9, 9][..], &[0; MAX_FRAME + 1][..]] {
             rustix::net::send(&other, frame, SendFlags::empty()).unwrap();
         }

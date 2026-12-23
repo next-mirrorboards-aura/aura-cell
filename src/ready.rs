@@ -18,8 +18,8 @@ pub enum NotReady {
     NoGuard,
     #[error("the guard has not told its state")]
     NoState,
-    #[error("the guard is of another lease")]
-    OtherLease,
+    #[error("the guard is not the guard of this cell")]
+    OtherGuard,
     #[error("the guard holds no state key")]
     NoStateKey,
     #[error("the binding of the service does not point to this guard")]
@@ -31,7 +31,7 @@ impl NotReady {
     pub const ALL: [NotReady; 5] = [
         NotReady::NoGuard,
         NotReady::NoState,
-        NotReady::OtherLease,
+        NotReady::OtherGuard,
         NotReady::NoStateKey,
         NotReady::Unbound,
     ];

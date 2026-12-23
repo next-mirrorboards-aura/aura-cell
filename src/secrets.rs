@@ -21,11 +21,13 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use aura_chain_sdk::cell::lease::Lease;
-use aura_chain_sdk::cell::report_data::Service;
+use aura_chain_sdk::cell::report_data::{Service, ServiceError};
 use aura_chain_sdk::checkpoint;
 use aura_chain_sdk::secrets::{
     self, HpkeSecret, OpenError, Refused, SenderKey, SystemRandom, open_in_cell,
 };
+use aura_guard::config::Config;
+use aura_guard::life::Addressee;
 
 use crate::link::Ready;
 
@@ -39,7 +41,7 @@ pub const OFFER_MARGIN: Duration = Duration::from_secs(60);
 /// i podpisem ma kilkaset bajtów.
 pub const MAX_PACKAGE: usize = 4096;
 
-/// Odbiorca pakietu, którym jest ta komórka i jej strażnik: z [`Ready`] strażnika.
+/// Odbiorca pakietu, którym jest ta komórka i jej strażnik.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipient {
     pub lease: Lease,
@@ -50,8 +52,27 @@ pub struct Recipient {
 }
 
 impl Recipient {
-    /// Odbiorca ze stanu strażnika.
-    pub fn of(ready: &Ready) -> Recipient {
+    /// Odbiorca z konfiguracji strażnika `config`: tej samej, z której strażnik składa swojego
+    /// ([`Addressee`]). Nazwa usługi musi być nazwą usługi (FW-101).
+    pub fn of(config: &Config) -> Result<Recipient, ServiceError> {
+        let Addressee {
+            lease,
+            service,
+            epoch,
+            config,
+            sender,
+        } = Addressee::of(config);
+        Ok(Recipient {
+            lease,
+            service: Service::parse(&service)?,
+            epoch,
+            config_hash: config,
+            sender,
+        })
+    }
+
+    /// Odbiorca, za którego strażnik się podaje w swoim stanie.
+    pub fn told(ready: &Ready) -> Recipient {
         Recipient {
             lease: ready.lease.clone(),
             service: ready.service.clone(),

@@ -1,22 +1,23 @@
-//! Gniazdo sterujące nadzorca → dziecko (tylko Linux).
+//! Gniazdo sterujące nadzorca → dziecko i wiadomość z deskryptorami (tylko Linux).
 //!
-//! Każde dziecko nadzorcy ([`crate::supervisor`]) dostaje jako fd 0 swój koniec pary
-//! `AF_UNIX`/`SOCK_SEQPACKET`, a przez nią deskryptory (SCM_RIGHTS, `rustix`, bez `unsafe`):
+//! Dziecko nadzorcy ([`crate::supervisor`]) dostaje jako fd 0 swój koniec pary
+//! `AF_UNIX`/`SOCK_SEQPACKET`, a przez nią gniazda nasłuchujące (SCM_RIGHTS, `rustix`, bez
+//! `unsafe`):
 //!
-//! - [`Control::Start`] raz, zaraz po starcie: swoje nasłuchujące gniazda TCP (strażnik jedno,
-//!   `serve` gniazdo komórki i gniazdo sondy) i swój koniec łącza `serve` ↔ strażnik
-//!   ([`crate::link`]);
-//! - [`Control::Relink`] przy każdym restarcie drugiego dziecka: nowy koniec łącza. Stary koniec
-//!   dziecko zamyka; od śmierci drugiego dziecka widzi na nim koniec pliku.
+//! - [`Control::Cell`] raz, zaraz po starcie `serve`: gniazdo komórki i gniazdo sondy;
+//! - [`Control::Guard`] raz, gdy nadzorca komórki związał port strażnika: jego gniazdo. Tą samą
+//!   wiadomością `serve` podaje je strażnikowi w drugim kontenerze ([`crate::handover`]).
 //!
-//! Wiadomość: `u8 wersja ‖ u8 rodzaj ‖ u64be generacja łącza`, dokładnie [`MESSAGE`] bajtów,
-//! i tyle deskryptorów, ile niesie rodzaj: [`Control::Start`] od jednego do [`MOST_LISTENERS`]
-//! gniazd nasłuchujących i na końcu łącze, [`Control::Relink`] samo łącze. Odbiorca bierze deskryptory z
-//! `MSG_CMSG_CLOEXEC` (nie przechodzą przez `exec`), odrzuca wiadomość uciętą (`MSG_TRUNC`,
-//! `MSG_CTRUNC`), o innej długości, wersji, rodzaju albo liczbie deskryptorów i sprawdza rodzaj
-//! każdego gniazda (`SO_TYPE`, `SO_DOMAIN`, `SO_ACCEPTCONN`). Odrzucone deskryptory zamyka.
+//! Dziecko strażnika nie dostaje przez gniazdo sterujące nic. Koniec gniazda mówi każdemu
+//! dziecku, że nadzorcy już nie ma.
 //!
-//! Nadzorca wysyła bez czekania (`MSG_DONTWAIT`) i bez SIGPIPE (`MSG_NOSIGNAL`): dziecko, które
+//! Wiadomość: `u8 wersja ‖ u8 rodzaj`, dokładnie [`MESSAGE`] bajtów, i tyle deskryptorów, ile
+//! niesie rodzaj. Odbiorca bierze deskryptory z `MSG_CMSG_CLOEXEC` (nie przechodzą przez `exec`),
+//! odrzuca wiadomość uciętą (`MSG_TRUNC`, `MSG_CTRUNC`), o innej długości, wersji, rodzaju albo
+//! liczbie deskryptorów i sprawdza rodzaj każdego gniazda (`SO_TYPE`, `SO_DOMAIN`,
+//! `SO_ACCEPTCONN`). Odrzucone deskryptory zamyka.
+//!
+//! Nadawca wysyła bez czekania (`MSG_DONTWAIT`) i bez SIGPIPE (`MSG_NOSIGNAL`): dziecko, które
 //! nie czyta, nie zatrzymuje nadzorcy, tylko kończy się jako dziecko, którego nie da się
 //! sterować.
 
@@ -31,35 +32,37 @@ use rustix::net::{
 use thiserror::Error;
 
 /// Wersja wiadomości sterujących.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 
-/// Długość każdej wiadomości: wersja, rodzaj, generacja.
-pub const MESSAGE: usize = 10;
+/// Długość każdej wiadomości: wersja i rodzaj.
+pub const MESSAGE: usize = 2;
 
-/// Najwięcej gniazd nasłuchujących w [`Control::Start`]: gniazdo komórki i gniazdo sondy `serve`.
-pub const MOST_LISTENERS: usize = 2;
+/// Najwięcej deskryptorów jednej wiadomości: [`Control::Cell`].
+const MOST_DESCRIPTORS: usize = 2;
 
-/// Najwięcej deskryptorów jednej wiadomości: [`Control::Start`] z [`MOST_LISTENERS`] i łączem.
-const MOST_DESCRIPTORS: usize = MOST_LISTENERS + 1;
+const CELL: u8 = 1;
+const GUARD: u8 = 2;
 
-const START: u8 = 1;
-const RELINK: u8 = 2;
-
-/// Wiadomość nadzorcy do dziecka.
+/// Wiadomość z gniazdami nasłuchującymi.
 #[derive(Debug)]
 pub enum Control {
-    /// Pierwsza wiadomość: nasłuchujące gniazda dziecka, w kolejności dziecka (od jednego do
-    /// [`MOST_LISTENERS`]), i jego koniec łącza generacji `generation`.
-    Start {
-        generation: u64,
-        listeners: Vec<OwnedFd>,
-        link: OwnedFd,
-    },
-    /// Nowy koniec łącza generacji `generation`, po restarcie drugiego dziecka.
-    Relink { generation: u64, link: OwnedFd },
+    /// Gniazdo komórki i gniazdo sondy, w tej kolejności.
+    Cell([OwnedFd; 2]),
+    /// Gniazdo strażnika.
+    Guard(OwnedFd),
 }
 
-/// Wiadomość sterująca, której dziecko nie przyjmuje.
+impl Control {
+    /// Ta sama wiadomość z własnymi deskryptorami tych samych gniazd.
+    pub fn try_clone(&self) -> io::Result<Control> {
+        Ok(match self {
+            Control::Cell([cell, probe]) => Control::Cell([cell.try_clone()?, probe.try_clone()?]),
+            Control::Guard(guard) => Control::Guard(guard.try_clone()?),
+        })
+    }
+}
+
+/// Wiadomość sterująca, której odbiorca nie przyjmuje.
 #[derive(Debug, Error)]
 pub enum ControlError {
     #[error("the control socket: {0}")]
@@ -76,12 +79,12 @@ pub enum ControlError {
     Descriptors { kind: u8, count: usize },
     #[error("a control message with ancillary data other than descriptors")]
     Ancillary,
-    #[error("the {0} from the supervisor is not of its kind")]
-    Socket(&'static str),
+    #[error("a descriptor of a control message is not a listening TCP socket")]
+    Listener,
 }
 
-/// Para `AF_UNIX`/`SOCK_SEQPACKET` z `CLOEXEC`: gniazdo sterujące i łącze `serve` ↔ strażnik.
-/// SEQPACKET zachowuje granice wiadomości: proces, który padnie w połowie, nie zostawia ułamka.
+/// Para `AF_UNIX`/`SOCK_SEQPACKET` z `CLOEXEC` na gniazdo sterujące. SEQPACKET zachowuje granice
+/// wiadomości: proces, który padnie w połowie, nie zostawia ułamka.
 pub fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(rustix::net::socketpair(
         AddressFamily::UNIX,
@@ -91,30 +94,13 @@ pub fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
     )?)
 }
 
-/// Wysyła `message` przez gniazdo sterujące `control` i zamyka u siebie jego deskryptory.
+/// Wysyła `message` przez gniazdo `control` i zamyka u siebie jego deskryptory.
 pub fn send(control: impl AsFd, message: Control) -> io::Result<()> {
-    let (kind, generation, descriptors) = match &message {
-        Control::Start {
-            generation,
-            listeners,
-            link,
-        } => {
-            if listeners.is_empty() || listeners.len() > MOST_LISTENERS {
-                return Err(io::Error::other("a start with no room for its listeners"));
-            }
-            let descriptors = listeners
-                .iter()
-                .map(AsFd::as_fd)
-                .chain([link.as_fd()])
-                .collect();
-            (START, *generation, descriptors)
-        }
-        Control::Relink { generation, link } => (RELINK, *generation, vec![link.as_fd()]),
+    let (kind, descriptors) = match &message {
+        Control::Cell([cell, probe]) => (CELL, vec![cell.as_fd(), probe.as_fd()]),
+        Control::Guard(guard) => (GUARD, vec![guard.as_fd()]),
     };
-    let mut bytes = [0; MESSAGE];
-    bytes[0] = VERSION;
-    bytes[1] = kind;
-    bytes[2..].copy_from_slice(&generation.to_be_bytes());
+    let bytes = [VERSION, kind];
 
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MOST_DESCRIPTORS))];
     let mut ancillary = SendAncillaryBuffer::new(&mut space);
@@ -136,19 +122,21 @@ pub fn send(control: impl AsFd, message: Control) -> io::Result<()> {
     Ok(())
 }
 
-/// Odbiera jedną wiadomość z gniazda sterującego `control`; `None` to koniec (nadzorca zamknął
-/// swój koniec). Na gnieździe nieblokującym bez wiadomości: [`io::ErrorKind::WouldBlock`].
+/// Odbiera jedną wiadomość z gniazda `control`; `None` to koniec (druga strona zamknęła swój
+/// koniec).
 pub fn receive(control: impl AsFd) -> Result<Option<Control>, ControlError> {
     // O bajt dłużej: dłuższa wiadomość wychodzi jako ucięta albo o złej długości.
     let mut bytes = [0; MESSAGE + 1];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MOST_DESCRIPTORS))];
     let mut ancillary = RecvAncillaryBuffer::new(&mut space);
-    let received = rustix::net::recvmsg(
-        control,
-        &mut [IoSliceMut::new(&mut bytes)],
-        &mut ancillary,
-        RecvFlags::CMSG_CLOEXEC,
-    )
+    let received = rustix::io::retry_on_intr(|| {
+        rustix::net::recvmsg(
+            &control,
+            &mut [IoSliceMut::new(&mut bytes)],
+            &mut ancillary,
+            RecvFlags::CMSG_CLOEXEC,
+        )
+    })
     .map_err(io::Error::from)?;
 
     // Deskryptory przejmuje od razu: każde odrzucenie niżej je zamyka.
@@ -176,34 +164,22 @@ pub fn receive(control: impl AsFd) -> Result<Option<Control>, ControlError> {
     if received.bytes != MESSAGE {
         return Err(ControlError::Length(received.bytes));
     }
-    if bytes[0] != VERSION {
-        return Err(ControlError::Version(bytes[0]));
+    let [version, kind, ..] = bytes;
+    if version != VERSION {
+        return Err(ControlError::Version(version));
     }
-    let kind = bytes[1];
-    let generation = u64::from_be_bytes(bytes[2..MESSAGE].try_into().expect("eight bytes"));
+    for descriptor in &descriptors {
+        check_listener(descriptor.as_fd())?;
+    }
     let count = descriptors.len();
-    let mut descriptors = descriptors.into_iter();
-    let message = match (kind, count) {
-        (START, 2..=MOST_DESCRIPTORS) => {
-            let listeners: Vec<OwnedFd> = descriptors.by_ref().take(count - 1).collect();
-            let link = descriptors.next().expect("a link after the listeners");
-            for listener in &listeners {
-                check_listener(listener.as_fd())?;
-            }
-            check_link(link.as_fd())?;
-            Control::Start {
-                generation,
-                listeners,
-                link,
-            }
+    let refused = move |_| ControlError::Descriptors { kind, count };
+    let message = match kind {
+        CELL => Control::Cell(<[OwnedFd; 2]>::try_from(descriptors).map_err(refused)?),
+        GUARD => {
+            let [guard] = <[OwnedFd; 1]>::try_from(descriptors).map_err(refused)?;
+            Control::Guard(guard)
         }
-        (RELINK, 1) => {
-            let link = descriptors.next().expect("one descriptor");
-            check_link(link.as_fd())?;
-            Control::Relink { generation, link }
-        }
-        (START | RELINK, count) => return Err(ControlError::Descriptors { kind, count }),
-        (kind, _) => return Err(ControlError::Kind(kind)),
+        kind => return Err(ControlError::Kind(kind)),
     };
 
     Ok(Some(message))
@@ -221,27 +197,12 @@ fn check_listener(socket: BorrowedFd<'_>) -> Result<(), ControlError> {
         )
     })();
     if listener != Ok(true) {
-        return Err(ControlError::Socket("listener"));
+        return Err(ControlError::Listener);
     }
     Ok(())
 }
 
-/// Gniazdo `AF_UNIX`/`SOCK_SEQPACKET`, które nie nasłuchuje; nie-gniazdo to ta sama odmowa.
-fn check_link(socket: BorrowedFd<'_>) -> Result<(), ControlError> {
-    let link = (|| {
-        Ok::<_, rustix::io::Errno>(
-            rustix::net::sockopt::socket_type(socket)? == SocketType::SEQPACKET
-                && rustix::net::sockopt::socket_domain(socket)? == AddressFamily::UNIX
-                && !rustix::net::sockopt::socket_acceptconn(socket)?,
-        )
-    })();
-    if link != Ok(true) {
-        return Err(ControlError::Socket("link"));
-    }
-    Ok(())
-}
-
-/// Gniazdo sterujące dziecka w środowisku tokio: kolejne wiadomości po [`Control::Start`].
+/// Gniazdo sterujące dziecka w środowisku tokio.
 ///
 /// Czyta je wątek z blokującym `recvmsg` (rejestracja deskryptora w tokio wymaga `unsafe`), który
 /// kończy się na końcu gniazda albo na pierwszym błędzie.
@@ -258,14 +219,7 @@ impl Receiver {
             .name("control".to_owned())
             .spawn(move || {
                 loop {
-                    let message = match receive(&control) {
-                        Err(ControlError::Io(error))
-                            if error.kind() == io::ErrorKind::Interrupted =>
-                        {
-                            continue;
-                        }
-                        message => message,
-                    };
+                    let message = receive(&control);
                     let more = matches!(message, Ok(Some(_)));
                     if sender.blocking_send(message).is_err() || !more {
                         return;
@@ -289,70 +243,43 @@ mod tests {
         crate::server::bind(0).unwrap().into()
     }
 
+    fn port(socket: &OwnedFd) -> u16 {
+        crate::server::bound_port(socket).unwrap()
+    }
+
     #[test]
-    fn a_start_carries_the_listeners_and_the_link() {
+    fn each_message_carries_its_listeners() {
         let (supervisor, child) = pair().unwrap();
-        let (link, peer) = pair().unwrap();
-        let (listener, probe) = (listener(), crate::server::bind_probe(0).unwrap().into());
-        let ports = [
-            crate::server::bound_port(&listener).unwrap(),
-            crate::server::bound_port(&probe).unwrap(),
-        ];
-        send(
-            &supervisor,
-            Control::Start {
-                generation: 7,
-                listeners: vec![listener, probe],
-                link,
-            },
-        )
-        .unwrap();
-
-        let Some(Control::Start {
-            generation,
-            listeners,
-            link,
-        }) = receive(&child).unwrap()
-        else {
-            panic!("not a start");
+        let message = Control::Cell([listener(), crate::server::bind_probe(0).unwrap().into()]);
+        let Control::Cell(sockets) = &message else {
+            unreachable!()
         };
-        assert_eq!(generation, 7);
-        // Gniazda przyszły w kolejności nadzorcy.
-        let received: Vec<u16> = listeners
-            .iter()
-            .map(|listener| crate::server::bound_port(listener).unwrap())
-            .collect();
-        assert_eq!(received, ports);
-        // Deskryptory przyszły z CLOEXEC.
-        for descriptor in listeners.iter().chain([&link]) {
-            assert!(
-                rustix::io::fcntl_getfd(descriptor)
-                    .unwrap()
-                    .contains(rustix::io::FdFlags::CLOEXEC)
-            );
-        }
-        // Łącze to drugi koniec pary `peer`.
-        rustix::net::send(&peer, b"x", rustix::net::SendFlags::empty()).unwrap();
-        let mut byte = [0; 1];
-        assert_eq!(
-            rustix::net::recv(&link, &mut byte, rustix::net::RecvFlags::empty())
-                .unwrap()
-                .0,
-            1
-        );
+        let ports = sockets.each_ref().map(port);
+        let guard = listener();
+        let guard_port = port(&guard);
+        // Klon niesie te same gniazda: nadzorca wysyła go każdemu kolejnemu dziecku.
+        send(&supervisor, message.try_clone().unwrap()).unwrap();
+        send(&supervisor, message).unwrap();
+        send(&supervisor, Control::Guard(guard)).unwrap();
 
-        send(
-            &supervisor,
-            Control::Relink {
-                generation: 8,
-                link: pair().unwrap().0,
-            },
-        )
-        .unwrap();
-        assert!(matches!(
-            receive(&child).unwrap(),
-            Some(Control::Relink { generation: 8, .. })
-        ));
+        for _ in 0..2 {
+            let Some(Control::Cell(sockets)) = receive(&child).unwrap() else {
+                panic!("not the sockets of the cell");
+            };
+            // Gniazda przyszły w kolejności nadzorcy i z CLOEXEC.
+            assert_eq!(sockets.each_ref().map(port), ports);
+            for descriptor in &sockets {
+                assert!(
+                    rustix::io::fcntl_getfd(descriptor)
+                        .unwrap()
+                        .contains(rustix::io::FdFlags::CLOEXEC)
+                );
+            }
+        }
+        let Some(Control::Guard(guard)) = receive(&child).unwrap() else {
+            panic!("not the socket of the guard");
+        };
+        assert_eq!(port(&guard), guard_port);
 
         drop(supervisor);
         assert!(receive(&child).unwrap().is_none());
@@ -364,7 +291,9 @@ mod tests {
         let mut space =
             [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MOST_DESCRIPTORS + 1))];
         let mut ancillary = SendAncillaryBuffer::new(&mut space);
-        assert!(ancillary.push(SendAncillaryMessage::ScmRights(descriptors)));
+        if !descriptors.is_empty() {
+            assert!(ancillary.push(SendAncillaryMessage::ScmRights(descriptors)));
+        }
         rustix::net::sendmsg(
             &supervisor,
             &[IoSlice::new(bytes)],
@@ -375,123 +304,99 @@ mod tests {
         receive(&child)
     }
 
-    fn message(kind: u8) -> [u8; MESSAGE] {
-        let mut bytes = [0; MESSAGE];
-        bytes[0] = VERSION;
-        bytes[1] = kind;
-        bytes
-    }
-
     #[test]
-    fn a_wrong_message_is_refused_and_its_descriptors_closed() {
+    fn a_wrong_message_is_refused() {
         let listener = listener();
-        let (link, _peer) = pair().unwrap();
-        let (listener, link) = (listener.as_fd(), link.as_fd());
+        let one = listener.as_fd();
 
         // Bufor ma miejsce na bajt więcej: wiadomość o bajt dłuższa ma złą długość, o dwa dłuższa
         // jest ucięta.
-        let mut longer = message(START).to_vec();
-        longer.push(0);
         assert!(matches!(
-            raw(&longer, &[listener, link]),
-            Err(ControlError::Length(length)) if length == MESSAGE + 1
+            raw(&[VERSION, GUARD, 0], &[one]),
+            Err(ControlError::Length(3))
         ));
-        longer.push(0);
         assert!(matches!(
-            raw(&longer, &[listener, link]),
+            raw(&[VERSION, GUARD, 0, 0], &[one]),
             Err(ControlError::Truncated)
         ));
         assert!(matches!(
-            raw(&message(START)[..9], &[listener, link]),
-            Err(ControlError::Length(9))
+            raw(&[VERSION], &[one]),
+            Err(ControlError::Length(1))
         ));
-        let mut version = message(START);
-        version[0] = 2;
-        assert!(matches!(
-            raw(&version, &[listener, link]),
-            Err(ControlError::Version(2))
-        ));
-        assert!(matches!(
-            raw(&message(3), &[link]),
-            Err(ControlError::Kind(3))
-        ));
-        assert!(matches!(
-            raw(&message(START), &[listener]),
-            Err(ControlError::Descriptors { kind: 1, count: 1 })
-        ));
-        assert!(matches!(
-            raw(&message(RELINK), &[link, link]),
-            Err(ControlError::Descriptors { kind: 2, count: 2 })
-        ));
-        // Cztery deskryptory to odmowa: ucięta, gdy nie mieszczą się w miejscu na trzy, albo o złej
-        // liczbie, gdy miejsce od rustix ma zapas wyrównania.
-        assert!(matches!(
-            raw(&message(START), &[listener, listener, listener, link]),
-            Err(ControlError::Truncated | ControlError::Descriptors { kind: 1, count: 4 })
-        ));
-        // Nadzorca nie wysyła startu bez gniazd ani z więcej niż dwoma.
-        for count in [0, MOST_LISTENERS + 1] {
-            let listeners = (0..count).map(|_| self::listener()).collect();
-            let (supervisor, _child) = pair().unwrap();
+        for version in [1, 3] {
+            assert!(matches!(
+                raw(&[version, GUARD], &[one]),
+                Err(ControlError::Version(got)) if got == version
+            ));
+        }
+        for kind in [0, 3] {
+            assert!(matches!(
+                raw(&[VERSION, kind], &[one]),
+                Err(ControlError::Kind(got)) if got == kind
+            ));
+        }
+        for (kind, descriptors) in [
+            (CELL, &[][..]),
+            (CELL, &[one][..]),
+            (GUARD, &[][..]),
+            (GUARD, &[one, one][..]),
+        ] {
             assert!(
-                send(
-                    &supervisor,
-                    Control::Start {
-                        generation: 1,
-                        listeners,
-                        link: pair().unwrap().0,
-                    },
-                )
-                .is_err(),
-                "{count}"
+                matches!(
+                    raw(&[VERSION, kind], descriptors),
+                    Err(ControlError::Descriptors { kind: got, count })
+                        if got == kind && count == descriptors.len()
+                ),
+                "{kind} {}",
+                descriptors.len()
             );
         }
+        // Trzy deskryptory to odmowa: ucięta, gdy nie mieszczą się w miejscu na dwa, albo o złej
+        // liczbie, gdy miejsce od rustix ma zapas wyrównania.
+        assert!(matches!(
+            raw(&[VERSION, CELL], &[one, one, one]),
+            Err(ControlError::Truncated
+                | ControlError::Descriptors {
+                    kind: CELL,
+                    count: 3
+                })
+        ));
     }
 
     #[test]
-    fn each_descriptor_must_be_a_socket_of_its_kind() {
+    fn each_descriptor_must_be_a_listening_socket() {
         let listener = listener();
-        let (link, _peer) = pair().unwrap();
+        let (unix, _peer) = pair().unwrap();
         let file = std::fs::File::open("/dev/null").unwrap();
         let stream = std::net::TcpStream::connect(std::net::SocketAddr::from((
             [127, 0, 0, 1],
-            crate::server::bound_port(&listener).unwrap(),
+            port(&listener),
         )))
         .unwrap();
         let unbound =
             socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-        let datagram = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::DGRAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .unwrap()
-        .0;
+        let datagram = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
 
-        for not_a_listener in [file.as_fd(), stream.as_fd(), unbound.as_fd(), link.as_fd()] {
-            // Pierwsze albo drugie gniazdo startu.
-            for descriptors in [
-                [not_a_listener, link.as_fd()].to_vec(),
-                [listener.as_fd(), not_a_listener, link.as_fd()].to_vec(),
+        for wrong in [
+            file.as_fd(),
+            stream.as_fd(),
+            unbound.as_fd(),
+            unix.as_fd(),
+            datagram.as_fd(),
+        ] {
+            for (kind, descriptors) in [
+                (GUARD, vec![wrong]),
+                (CELL, vec![wrong, listener.as_fd()]),
+                (CELL, vec![listener.as_fd(), wrong]),
             ] {
                 assert!(
                     matches!(
-                        raw(&message(START), &descriptors),
-                        Err(ControlError::Socket("listener"))
+                        raw(&[VERSION, kind], &descriptors),
+                        Err(ControlError::Listener)
                     ),
-                    "{not_a_listener:?}"
+                    "{kind} {wrong:?}"
                 );
             }
-        }
-        for not_a_link in [file.as_fd(), listener.as_fd(), datagram.as_fd()] {
-            assert!(
-                matches!(
-                    raw(&message(RELINK), &[not_a_link]),
-                    Err(ControlError::Socket("link"))
-                ),
-                "{not_a_link:?}"
-            );
         }
     }
 
@@ -499,14 +404,9 @@ mod tests {
     #[test]
     fn a_child_that_does_not_read_does_not_hold_the_supervisor() {
         let (supervisor, _child) = pair().unwrap();
+        let message = Control::Guard(listener());
         let error = loop {
-            if let Err(error) = send(
-                &supervisor,
-                Control::Relink {
-                    generation: 1,
-                    link: pair().unwrap().0,
-                },
-            ) {
+            if let Err(error) = send(&supervisor, message.try_clone().unwrap()) {
                 break error;
             }
         };
@@ -515,14 +415,7 @@ mod tests {
         // Bez SIGPIPE: koniec dziecka zamknięty to błąd, nie sygnał.
         let (supervisor, child) = pair().unwrap();
         drop(child);
-        let error = send(
-            &supervisor,
-            Control::Relink {
-                generation: 1,
-                link: pair().unwrap().0,
-            },
-        )
-        .unwrap_err();
+        let error = send(&supervisor, message).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 
@@ -530,19 +423,15 @@ mod tests {
     async fn the_receiver_waits_for_the_next_message() {
         let (supervisor, child) = pair().unwrap();
         let mut receiver = Receiver::new(child).unwrap();
-        let next = tokio::spawn(async move { receiver.next().await });
+        let next = tokio::spawn(async move {
+            let message = receiver.next().await;
+            (message, receiver)
+        });
         tokio::task::yield_now().await;
-        send(
-            &supervisor,
-            Control::Relink {
-                generation: 3,
-                link: pair().unwrap().0,
-            },
-        )
-        .unwrap();
-        assert!(matches!(
-            next.await.unwrap().unwrap(),
-            Some(Control::Relink { generation: 3, .. })
-        ));
+        send(&supervisor, Control::Guard(listener())).unwrap();
+        let (message, mut receiver) = next.await.unwrap();
+        assert!(matches!(message.unwrap(), Some(Control::Guard(_))));
+        drop(supervisor);
+        assert!(receiver.next().await.unwrap().is_none());
     }
 }

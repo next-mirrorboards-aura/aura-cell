@@ -8,9 +8,10 @@
 //!   (`GET /started`, `GET /ready`) przez HTTP na porcie sondy (tylko Linux);
 //! - [`source`]: źródło połączenia, udziały połączeń i limit tempa na źródło;
 //! - [`rate`]: limit tempa raportów;
-//! - [`supervisor`]: nadzorca, który trzyma porty komórki, strażnika i sondy przez restarty dzieci
-//!   `serve` i strażnika (tylko Linux);
+//! - [`supervisor`]: nadzorca kontenera, w kontenerze komórki z portami komórki, strażnika i sondy,
+//!   które trzyma przez restarty dziecka (tylko Linux);
 //! - [`control`]: gniazdo sterujące nadzorca → dziecko z deskryptorami (tylko Linux);
+//! - [`handover`]: przekazanie portu strażnika do jego kontenera i początek łącza (tylko Linux);
 //! - [`ready`]: powody, dla których komórka nie jest gotowa;
 //! - [`link`]: ramki łącza `serve` ↔ strażnik;
 //! - [`guard_link`]: łącze ze strażnikiem po stronie `serve` (tylko Linux);
@@ -26,6 +27,8 @@ pub mod config;
 pub mod control;
 #[cfg(target_os = "linux")]
 pub mod guard_link;
+#[cfg(target_os = "linux")]
+pub mod handover;
 #[cfg(target_os = "linux")]
 pub mod inbox;
 pub mod link;
@@ -57,3 +60,11 @@ pub const GUARD_PORT: u16 = 791;
 /// kubeleta bez TLS (`server::answer_probes`); ta sama stała co `ProbePort` w SDK Go, której
 /// kontener najemcy nie deklaruje. Chroni go to samo co [`GUARD_PORT`].
 pub const PROBE_PORT: u16 = 792;
+
+/// Użytkownik kontenera strażnika: jedyny, któremu `serve` podaje port strażnika i klucze
+/// ([`handover`]); ta sama stała co `GuardUser` w SDK Go.
+pub const GUARD_USER: u32 = 64792;
+
+/// Gniazdo w wolumenie wspólnym dla kontenera komórki i kontenera strażnika, którym strażnik
+/// bierze swój port ([`handover`]); katalog to `CellLinkPath` w SDK Go.
+pub const CELL_SOCKET: &str = "/run/aura-cell/cell.sock";

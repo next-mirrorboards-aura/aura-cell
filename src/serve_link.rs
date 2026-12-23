@@ -1,7 +1,7 @@
 //! Łącze z `serve` po stronie strażnika (tylko Linux): lustro [`crate::guard_link`].
 //!
-//! Strażnik dostaje od nadzorcy koniec łącza każdej generacji ([`crate::control`]) i podaje go
-//! [`ServeLink::relink`]. Na każde łącze od razu idzie jego stan ([`Ready`]: stan strażnika
+//! Strażnik łączy się z `serve` sam ([`crate::handover::follow`]) i każde połączenie prowadzi do
+//! końca w [`ServeLink::follow`]. Na każde łącze od razu idzie jego stan ([`Ready`]: stan strażnika
 //! i adresat pakietu, [`Addressee`]), a potem każda zmiana stanu ([`ServeLink::push`]). Ramki
 //! `serve` czyta wątek z blokującym `recv`, tak jak po drugiej stronie: [`Deliver`] staje się
 //! dostawą życia strażnika ([`Delivery`]), a jej wynik wraca tym samym łączem jako [`Answer`]
@@ -17,23 +17,17 @@ use aura_chain_sdk::cell::report_data::{Service, ServiceError};
 use aura_chain_sdk::secrets::{DeliveredKey, OpenedFor, Terms};
 use aura_guard::life::{Accepted, Addressee, Delivery, DeliveryRefused};
 use aura_guard::stage::Stage;
-use rustix::net::{RecvFlags, SendFlags, Shutdown};
+use rustix::net::{RecvFlags, SendFlags};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::link::{
     self, Answer, Deliver, GuardStage, MAX_FRAME, Outcome, Ready, RefusalCode, ToGuard, ToServe,
 };
 
-#[derive(Debug)]
-struct Current {
-    generation: u64,
-    link: Arc<OwnedFd>,
-}
-
-/// Łącze strażnika z `serve` przez kolejne generacje.
+/// Łącze strażnika z `serve` przez kolejne połączenia.
 #[derive(Debug)]
 pub struct ServeLink {
-    current: Mutex<Option<Current>>,
+    current: Mutex<Option<Arc<OwnedFd>>>,
     stage: watch::Receiver<Stage>,
     addressee: Addressee,
     service: Service,
@@ -58,26 +52,18 @@ impl ServeLink {
         }))
     }
 
-    /// Łącze generacji `generation`: zastępuje poprzednie (budzi i kończy jego wątek) i od razu
-    /// dostaje bieżący stan.
-    pub fn relink(self: &Arc<Self>, generation: u64, link: OwnedFd) -> io::Result<()> {
+    /// Prowadzi łącze `link` do jego końca: od razu podaje na nim bieżący stan, a potem czyta
+    /// dostawy. Wołane po kolei, z jednego wątku.
+    pub fn follow(&self, link: OwnedFd) {
         let link = Arc::new(link);
         {
             let mut current = self.current.lock().expect("the link lock is not poisoned");
-            if let Some(previous) = current.replace(Current {
-                generation,
-                link: Arc::clone(&link),
-            }) {
-                let _ = rustix::net::shutdown(&*previous.link, Shutdown::Both);
-            }
-            self.send_ready(current.as_ref());
+            *current = Some(Arc::clone(&link));
+            self.send_ready(current.as_deref());
         }
-
-        let this = Arc::clone(self);
-        std::thread::Builder::new()
-            .name(format!("serve-link-{generation}"))
-            .spawn(move || this.read(generation, &link))?;
-        Ok(())
+        self.read(&link);
+        tracing::info!("the link to serve ended");
+        *self.current.lock().expect("the link lock is not poisoned") = None;
     }
 
     /// Wypycha każdą zmianę stanu strażnika na bieżące łącze, aż stan zniknie (koniec życia
@@ -86,7 +72,7 @@ impl ServeLink {
         let mut stage = self.stage.clone();
         while stage.changed().await.is_ok() {
             let current = self.current.lock().expect("the link lock is not poisoned");
-            self.send_ready(current.as_ref());
+            self.send_ready(current.as_deref());
         }
     }
 
@@ -111,18 +97,18 @@ impl ServeLink {
 
     /// Bieżący stan na łącze `current`; wołane pod blokadą łącza, więc ostatnia ramka na łączu
     /// zawsze niesie najnowszy stan.
-    fn send_ready(&self, current: Option<&Current>) {
-        let Some(current) = current else {
+    fn send_ready(&self, current: Option<&OwnedFd>) {
+        let Some(link) = current else {
             return;
         };
         let frame = link::encode_to_serve(&ToServe::Ready(Box::new(self.ready())));
-        if let Err(error) = send(&current.link, &frame) {
-            tracing::warn!(generation = current.generation, %error, "the state to serve");
+        if let Err(error) = send(link, &frame) {
+            tracing::warn!(%error, "the state to serve");
         }
     }
 
-    /// Czyta dostawy łącza `generation` do jego końca.
-    fn read(&self, generation: u64, link: &OwnedFd) {
+    /// Czyta dostawy łącza `link` do jego końca.
+    fn read(&self, link: &OwnedFd) {
         let mut buffer = zeroize::Zeroizing::new([0; MAX_FRAME]);
         loop {
             let length = match rustix::net::recv(link, &mut *buffer, RecvFlags::TRUNC) {
@@ -130,7 +116,7 @@ impl ServeLink {
                 Ok((_, length)) => length,
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(error) => {
-                    tracing::error!(generation, %error, "the link to serve");
+                    tracing::error!(%error, "the link to serve");
                     break;
                 }
             };
@@ -147,13 +133,12 @@ impl ServeLink {
                     };
                     let frame = link::encode_to_serve(&ToServe::Answer(Answer { id, outcome }));
                     if let Err(error) = send(link, &frame) {
-                        tracing::warn!(generation, %error, "the answer to serve");
+                        tracing::warn!(%error, "the answer to serve");
                     }
                 }
-                Err(error) => tracing::error!(generation, %error, "a frame from serve"),
+                Err(error) => tracing::error!(%error, "a frame from serve"),
             }
         }
-        tracing::info!(generation, "the link to serve ended");
     }
 
     /// Podaje dostawę życiu strażnika i czeka na wynik; `None`, gdy życie strażnika się
@@ -305,8 +290,14 @@ mod tests {
         .to_vec()
     }
 
+    /// Prowadzi łącze w swoim wątku, jak strażnik.
+    fn follow(link: &Arc<ServeLink>, end: OwnedFd) -> std::thread::JoinHandle<()> {
+        let link = Arc::clone(link);
+        std::thread::spawn(move || link.follow(end))
+    }
+
     /// Nowe łącze dostaje od razu bieżący stan z adresatem, a każda zmiana stanu idzie na
-    /// bieżące łącze; łącze poprzedniej generacji się kończy.
+    /// bieżące łącze; bez łącza zmiana nie ginie, bo następne zaczyna od bieżącego stanu.
     #[tokio::test(flavor = "multi_thread")]
     async fn each_link_gets_the_state_and_each_change_of_it() {
         let (stage, stages) = watch::channel(Stage::AwaitingSecrets);
@@ -315,7 +306,7 @@ mod tests {
         tokio::spawn(Arc::clone(&link).push());
 
         let (first, guard_end) = pair();
-        link.relink(1, guard_end).unwrap();
+        let following = follow(&link, guard_end);
         assert_eq!(next(&first), ready(GuardStage::AwaitingSecrets));
         stage.send_replace(Stage::Starting {
             reason: "no header".to_owned(),
@@ -323,17 +314,18 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(next(&first), ready(GuardStage::Starting));
 
+        // Koniec `serve` kończy łącze; stan zmienia się, zanim przyjdzie następne.
+        drop(first);
+        following.join().unwrap();
+        stage.send_replace(Stage::Unbound {
+            reason: "moved".to_owned(),
+            sequence: 2,
+        });
+        tokio::task::yield_now().await;
+
         let (second, guard_end) = pair();
-        link.relink(2, guard_end).unwrap();
-        assert_eq!(next(&second), ready(GuardStage::Starting));
-        let mut buffer = [0; MAX_FRAME];
-        assert_eq!(
-            rustix::net::recv(&first, &mut buffer, RecvFlags::empty())
-                .unwrap()
-                .1,
-            0,
-            "the link of the first generation ends"
-        );
+        follow(&link, guard_end);
+        assert_eq!(next(&second), ready(GuardStage::Unbound));
         stage.send_replace(Stage::Refusing {
             reason: "broken".to_owned(),
         });
@@ -349,7 +341,7 @@ mod tests {
         let (deliveries, mut taken) = mpsc::channel(1);
         let link = ServeLink::new(addressee(), stages, deliveries).unwrap();
         let (serve_end, guard_end) = pair();
-        link.relink(1, guard_end).unwrap();
+        follow(&link, guard_end);
         assert_eq!(next(&serve_end), ready(GuardStage::AwaitingSecrets));
 
         let answers = [

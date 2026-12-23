@@ -1,12 +1,14 @@
-//! `aura-cell`: komórka TEE (tylko Linux). Bez argumentów to nadzorca
-//! ([`aura_cell::supervisor`]), który wiąże port komórki, port strażnika i port sondy i uruchamia
-//! dzieci `aura-cell serve` (raport atestacji przez HTTPS i odpowiedzi sondom) i `aura-cell guard`
-//! (strażnik). Każde dziecko dostaje swoje gniazda nasłuchujące i koniec łącza przez gniazdo
-//! sterujące ([`aura_cell::control`]). Sondy kubeleta to `httpGet` na porcie sondy, na które
-//! odpowiada `serve` ([`aura_cell::server::answer_probes`]).
+//! `aura-cell`: komórka TEE (tylko Linux), jeden obraz dla dwóch kontenerów poda:
 //!
-//! `guard` to strażnik aury (crate `aura-guard`) w tym samym procesie co jego łącze z `serve`
-//! (AF-Q278): obraz komórki niesie jedną binarkę.
+//! - kontener komórki: `aura-cell` to nadzorca ([`aura_cell::supervisor`]), który wiąże port
+//!   komórki, port strażnika i port sondy, a jego dziecko `aura-cell serve` daje raport atestacji
+//!   przez HTTPS, przyjmuje sekrety i odpowiada sondom kubeleta
+//!   ([`aura_cell::server::answer_probes`]);
+//! - kontener strażnika: `aura-cell guard` to nadzorca, a jego dziecko `aura-cell guard serve`
+//!   strażnik aury (crate `aura-guard`, AF-Q278).
+//!
+//! Dziecko dostaje swoje gniazda przez gniazdo sterujące ([`aura_cell::control`]), a strażnik swój
+//! port i łącze z `serve` przez gniazdo we wspólnym wolumenie ([`aura_cell::handover`]).
 
 use std::process::ExitCode;
 
@@ -22,6 +24,7 @@ fn main() -> ExitCode {
 
 #[cfg(target_os = "linux")]
 mod cell {
+    use std::io;
     use std::os::fd::{AsFd, OwnedFd};
     use std::path::Path;
     use std::process::ExitCode;
@@ -31,17 +34,21 @@ mod cell {
     use aura_cell::config::{self, Source};
     use aura_cell::control::{self, Control, Receiver};
     use aura_cell::guard_link::GuardLink;
+    use aura_cell::handover::{self, Port};
     use aura_cell::inbox::Inbox;
     use aura_cell::report::{self, Reporter, System, TSM_REPORT, Tsm};
-    use aura_cell::secrets::CellOpener;
+    use aura_cell::secrets::{CellOpener, Recipient};
     use aura_cell::serve_link::ServeLink;
     use aura_cell::server::{self, Cell, Limits};
     use aura_cell::source::PodAddresses;
-    use aura_cell::supervisor::Child;
+    use aura_cell::supervisor::{self, Child};
     use aura_guard::life::Started;
-    use korea::envelope::{Envelope as _, Variables};
-    use korea::server::ServerEnvelope;
+    use korea::envelope::Envelope as _;
+    use korea::server::{Server, ServerEnvelope};
+    use rustix::process::DumpableBehavior;
     use tokio::signal::unix::{SignalKind, signal};
+    use tokio::sync::{mpsc, oneshot, watch};
+    use tokio::task::JoinSet;
 
     pub fn main() -> ExitCode {
         tracing_subscriber::fmt()
@@ -51,12 +58,14 @@ mod cell {
             .init();
 
         let arguments: Vec<String> = std::env::args().skip(1).collect();
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
         let outcome = match arguments.as_slice() {
-            [] => supervise(),
-            [command] if command == "serve" => serve(),
-            [command] if command == "guard" => guard(),
+            [] => supervise_the_cell(),
+            ["serve"] => serve(),
+            ["guard"] => supervise_the_guard(),
+            ["guard", "serve"] => guard(),
             _ => {
-                eprintln!("usage: aura-cell [serve|guard]");
+                eprintln!("usage: aura-cell [guard] [serve]");
                 return ExitCode::from(2);
             }
         };
@@ -70,114 +79,135 @@ mod cell {
         }
     }
 
-    type Outcome = Result<(), Box<dyn std::error::Error>>;
+    type Failure = Box<dyn std::error::Error>;
+    type Outcome = Result<(), Failure>;
 
     fn variable(name: &str) -> Option<String> {
         std::env::var(name).ok()
     }
 
-    fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    fn runtime() -> io::Result<tokio::runtime::Runtime> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
     }
 
-    /// Nadzorca: wiąże porty komórki, strażnika i sondy i nadzoruje dzieci tego samego pliku
-    /// wykonywalnego.
-    fn supervise() -> Outcome {
-        // Porty idą pierwsze, przed czymkolwiek wolnym: najemca, który dzieli sieć poda, nie zajmie
-        // ich w tym czasie. Nieudane wiązanie kończy nadzorcę.
-        let socket = server::bind(config::port(variable)?)?;
-        let guard_socket = server::bind(config::guard_port(variable)?)?;
-        let probe_socket = server::bind_probe(config::probe_port(variable)?)?;
-        // Przy porcie 0 związany port dał system: ten trafia do dziennika i do dzieci.
-        let (port, guard_port, probe_port) = (
-            server::bound_port(&socket)?,
-            server::bound_port(&guard_socket)?,
-            server::bound_port(&probe_socket)?,
-        );
-        tracing::info!(port, guard_port, probe_port, "holding the ports");
+    /// Bez zrzutów pamięci i bez `ptrace` innych procesów tego użytkownika (M1 przeglądu planu S4).
+    fn hide() -> Outcome {
+        Ok(rustix::process::set_dumpable_behavior(
+            DumpableBehavior::NotDumpable,
+        )?)
+    }
 
-        // Najem, źródło raportów i środowisko strażnika sprawdza już nadzorca: zła konfiguracja kończy
-        // start od razu (i zwalnia porty), zamiast pętli dzieci, które padają.
-        config::lease(variable)?;
+    /// Pierwszy krok dziecka: pierwsze do zabicia przy braku pamięci (nadzorca zostaje), a potem
+    /// [`hide`].
+    ///
+    /// Kolejność ma znaczenie: procesowi, którego nie wolno zrzucić, pliki `/proc/self` należą do
+    /// roota, więc dziecko bez roota nie zapisałoby już `oom_score_adj` (L-3 przeglądu kodu S4).
+    /// Takie jest od razu dziecko z obrazu, którego binarki nikt poza rootem nie czyta: wtedy
+    /// o kolejności przy braku pamięci decyduje jądro.
+    fn harden() -> Outcome {
+        match std::fs::write("/proc/self/oom_score_adj", "1000") {
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && !rustix::process::geteuid().is_root() =>
+            {
+                tracing::debug!(%error, "the order of the kernel when memory runs out");
+            }
+            written => written?,
+        }
+        hide()
+    }
+
+    /// Dziecko tego samego pliku wykonywalnego.
+    fn child(
+        arguments: &[&str],
+        ports: &[(&str, u16)],
+        sockets: Vec<Control>,
+    ) -> io::Result<Child> {
+        Ok(Child {
+            program: std::env::current_exe()?,
+            arguments: arguments.iter().map(Into::into).collect(),
+            environment: config::environment(std::env::vars_os(), ports),
+            sockets,
+        })
+    }
+
+    /// Nadzorca komórki: wiąże porty komórki, strażnika i sondy i nadzoruje `serve`.
+    fn supervise_the_cell() -> Outcome {
+        // Porty idą pierwsze, przed czymkolwiek wolnym: najemca, który dzieli sieć poda, nie zajmie
+        // ich w tym czasie. Nieudane wiązanie portu komórki albo sondy kończy nadzorcę; na port
+        // strażnika, który może jeszcze trzymać strażnik sprzed restartu, nadzorca czeka.
+        let socket = server::bind(config::port(variable)?)?;
+        let probe = server::bind_probe(config::probe_port(variable)?)?;
+        // Przy porcie 0 związany port dał system: ten trafia do dziennika i do dziecka.
+        let (port, probe_port) = (server::bound_port(&socket)?, server::bound_port(&probe)?);
+        tracing::info!(port, probe_port, "holding the ports");
+        let guard_port = config::guard_port(variable)?;
+        let runtime = runtime()?;
+        let mut holding = Box::pin(supervisor::hold(guard_port));
+        // Pierwsza próba od razu; następne, gdy trzeba, robi już nadzorca.
+        let held = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                held = &mut holding => Some(held),
+                () = std::future::ready(()) => None,
+            }
+        });
+
+        hide()?;
+        // Konfigurację sprawdza już nadzorca: zła kończy start od razu (i zwalnia porty), zamiast
+        // pętli dzieci, które padają.
         config::source(variable)?;
         config::pod_probes(variable)?;
-        let variables: Vec<_> = std::env::vars_os().collect();
-        let mut guard_environment = config::guard_environment(variables.clone())?;
-        // Konfigurację strażnika czyta strażnik, z adresem nasłuchu, który podaje mu nadzorca.
-        let guard_config = aura_guard::config::Config::read(&Variables::from_os_pairs(
-            guard_environment
-                .iter()
-                .cloned()
-                .chain([config::guard_listen(guard_port)]),
-        ))?;
-        // Katalog pliku tokenu w wolumenie tokenu zakłada nadzorca, zanim strażnik wstanie.
-        aura_cell::token::prepare(&guard_config.common.token_file)?;
-        let program = std::env::current_exe()?;
-        guard_environment.push(config::guard_listen(guard_port));
+        config::guard_user(variable)?;
+        let (guard, _) = config::guard_config(std::env::vars_os(), guard_port)?;
+        Recipient::of(&guard)?;
 
-        let serve = Child {
-            role: "serve",
-            program: program.clone(),
-            arguments: vec!["serve".into()],
-            environment: config::serve_environment(variables, port, probe_port),
-            listeners: vec![socket.into(), probe_socket.into()],
-        };
-        let guard = Child {
-            role: "guard",
-            program,
-            arguments: vec!["guard".into()],
-            environment: guard_environment,
-            listeners: vec![guard_socket.into()],
-        };
-        runtime()?.block_on(aura_cell::supervisor::supervise(serve, guard))?;
+        let serve = child(
+            &["serve"],
+            &[
+                ("AURA_CELL_PORT", port),
+                ("AURA_CELL_PROBE_PORT", probe_port),
+            ],
+            vec![Control::Cell([socket.into(), probe.into()])],
+        )?;
+        runtime.block_on(supervisor::supervise(serve, async move {
+            match held {
+                Some(held) => held,
+                None => holding.await,
+            }
+        }))?;
 
         Ok(())
     }
 
-    /// Pierwszy krok dziecka: bez zrzutów pamięci i bez `ptrace` innych procesów tego użytkownika
-    /// (M1 przeglądu planu S4) i pierwsze do zabicia przy braku pamięci (nadzorca, który trzyma
-    /// porty, zostaje).
-    ///
-    /// `oom_score_adj` idzie przed `NotDumpable`: po nim pliki `/proc/self` należą do roota, więc
-    /// dziecko bez roota (osobne UID po S4.10) nie zapisałoby go (L-3 przeglądu kodu S4).
-    fn harden() -> Outcome {
-        std::fs::write("/proc/self/oom_score_adj", "1000")?;
-        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
+    /// Nadzorca strażnika: zakłada katalog pliku tokenu i nadzoruje strażnika. Portu nie trzyma:
+    /// strażnik bierze go od `serve` ([`handover`]).
+    fn supervise_the_guard() -> Outcome {
+        hide()?;
+        let (guard, _) = config::guard_config(std::env::vars_os(), config::guard_port(variable)?)?;
+        // Katalog pliku tokenu w wolumenie tokenu zakłada nadzorca, raz, zanim strażnik wstanie.
+        aura_cell::token::prepare(&guard.common.token_file)?;
+
+        let guard = child(&["guard", "serve"], &[], Vec::new())?;
+        runtime()?.block_on(supervisor::supervise(guard, std::future::pending()))?;
+
         Ok(())
     }
 
-    /// [`Control::Start`] od nadzorcy z gniazda sterującego (stdin). Gniazdo przechodzi na
-    /// deskryptor z `CLOEXEC`, a na stdin idzie `/dev/null`: podproces dziecka nie dziedziczy
-    /// gniazda, którym przychodzą końce łącza (L-2 przeglądu kodu S4).
-    /// Start dziecka od nadzorcy: gniazdo sterujące, generacja łącza, `N` gniazd nasłuchujących
-    /// i koniec łącza.
-    type Start<const N: usize> = (OwnedFd, u64, [OwnedFd; N], OwnedFd);
-
-    /// Dziecko dostaje dokładnie `N` gniazd nasłuchujących: `serve` dwa, strażnik jedno.
-    fn child<const N: usize>() -> Result<Start<N>, Box<dyn std::error::Error>> {
+    /// Gniazdo sterujące od nadzorcy (stdin). Przechodzi na deskryptor z `CLOEXEC`, a na stdin
+    /// idzie `/dev/null`: podproces dziecka nie dziedziczy gniazda, którym przychodzą porty (L-2
+    /// przeglądu kodu S4).
+    fn control_socket() -> io::Result<OwnedFd> {
         let control = std::io::stdin().as_fd().try_clone_to_owned()?;
         let null = std::fs::File::open("/dev/null")?;
         rustix::stdio::dup2_stdin(&null)?;
-        drop(null);
-        match control::receive(&control)? {
-            Some(Control::Start {
-                generation,
-                listeners,
-                link,
-            }) => {
-                let listeners = <[OwnedFd; N]>::try_from(listeners).map_err(|listeners| {
-                    format!("{} listeners from the supervisor, not {N}", listeners.len())
-                })?;
-                Ok((control, generation, listeners, link))
-            }
-            _ => Err("the first message of the supervisor is not a start".into()),
-        }
+        Ok(control)
     }
 
-    /// Dziecko `serve`: raporty na gnieździe komórki i odpowiedzi sondom na gnieździe sondy od
-    /// nadzorcy.
+    /// Dziecko `serve`: raporty i sekrety na gnieździe komórki, odpowiedzi sondom na gnieździe
+    /// sondy i port strażnika dla jego kontenera, wszystkie gniazda od nadzorcy.
     fn serve() -> Outcome {
         harden()?;
         let port = config::port(variable)?;
@@ -188,108 +218,147 @@ mod cell {
                 "AURA_CELL_PORT or AURA_CELL_PROBE_PORT is 0: a child gets the bound port from its supervisor".into(),
             );
         }
-        let lease = config::lease(variable)?;
-        let (control, generation, [listener, probe], link) = child()?;
-
-        let reporter = reporter()?;
-        let binding = Binding::generate()?;
-        let runtime = runtime()?;
-
-        let link = {
-            let guard_link = Arc::new(GuardLink::default());
-            guard_link.relink(generation, link)?;
-            guard_link
+        let (guard, _) = config::guard_config(std::env::vars_os(), config::guard_port(variable)?)?;
+        let recipient = Recipient::of(&guard)?;
+        let control = control_socket()?;
+        let Some(Control::Cell([listener, probe])) = control::receive(&control)? else {
+            return Err(
+                "the first message of the supervisor is not the sockets of the cell".into(),
+            );
         };
-        let inbox = Arc::new(Inbox::new(Arc::clone(&link), Arc::new(CellOpener)));
-        let pod = PodAddresses::read(Path::new("/proc"))?;
+
+        let link = Arc::new(GuardLink::default());
+        let inbox = Arc::new(Inbox::new(
+            recipient,
+            Arc::clone(&link),
+            Arc::new(CellOpener),
+        ));
         let cell = Arc::new(Cell {
-            reporter,
-            binding,
-            lease,
-            inbox,
-            pod,
+            reporter: reporter()?,
+            binding: Binding::generate()?,
+            inbox: Arc::clone(&inbox),
+            pod: PodAddresses::read(Path::new("/proc"))?,
         });
-        runtime.block_on(run(
-            [(listener, port), (probe, probe_port)],
-            cell,
-            Receiver::new(control)?,
-            generation,
-        ))
+        let limits = Limits {
+            pod_probes: config::pod_probes(variable)?,
+            ..Limits::CELL
+        };
+        let path = config::socket(variable);
+        let user = config::guard_user(variable)?;
+
+        runtime()?.block_on(async move {
+            // Dziecko nigdy nie wiąże portu samo: gniazda od nadzorcy albo błąd.
+            let listener = server::inherited(listener, port)?;
+            let probe = server::inherited(probe, probe_port)?;
+            let address = listener.local_addr()?;
+            tracing::info!(%address, platform = cell.reporter.platform().name(), "serving");
+
+            tokio::spawn(inbox.follow());
+            let mut link = Some(link);
+            let stopping = stopped(Receiver::new(control)?, move |message| {
+                let (Control::Guard(guard), Some(link)) = (message, link.take()) else {
+                    return Err("another socket of the guard from the supervisor".into());
+                };
+                let socket = handover::listen(&path)?;
+                std::thread::Builder::new()
+                    .name("handover".to_owned())
+                    .spawn(move || handover::give(&socket, &guard, user, &link))?;
+                Ok(())
+            });
+            tokio::pin!(stopping);
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = server::serve(listener, probe, cell, limits, async move {
+                let _ = stopped.await;
+            });
+            tokio::pin!(served);
+            let outcome = tokio::select! {
+                served = &mut served => return Ok(served?),
+                outcome = &mut stopping => outcome,
+            };
+            drop(stop);
+            served.await?;
+            outcome
+        })
     }
 
-    /// Dziecko `guard`: strażnik aury (`aura_guard`) na listenerze od nadzorcy. Konfigurację czyta
-    /// ze środowiska, które nadzorca mu podał (jego koperty, najem i adres nasłuchu), klucz stanu
-    /// dostaje od `serve` łączem ([`ServeLink`]), a jego stan wraca tym łączem do `serve`. Koniec
-    /// życia strażnika (awaria, której sam nie naprawi) to koniec dziecka: nadzorca uruchamia
-    /// nowe z nowym łączem, a stary klucz oferty z nim ginie.
+    /// Dziecko strażnika (`aura_guard`). Port i łącze bierze od `serve` ([`handover::follow`]):
+    /// klucz stanu przychodzi łączem ([`ServeLink`]), a stan strażnika nim wraca. Z końcem łącza
+    /// strażnik przestaje przyjmować na tym porcie, a zaczęte wywołania kończy obok następnego.
+    /// Koniec życia strażnika (awaria, której sam nie naprawi) to koniec dziecka: nadzorca
+    /// uruchamia nowe z nowym łączem, a stary klucz oferty z nim ginie.
     fn guard() -> Outcome {
         harden()?;
-        let variables = Variables::from_os_pairs(std::env::vars_os());
-        let config = aura_guard::config::Config::read(&variables)?;
+        let (config, variables) =
+            config::guard_config(std::env::vars_os(), config::guard_port(variable)?)?;
         let envelope = ServerEnvelope::read(&variables)?;
-        let (control, generation, [listener], link) = child()?;
-        let runtime = runtime()?;
-        runtime.block_on(async move {
-            let mut receiver = Receiver::new(control)?;
-            let (deliver, deliveries) = tokio::sync::mpsc::channel(1);
+        let path = config::socket(variable);
+        let control = control_socket()?;
+
+        runtime()?.block_on(async move {
+            let (deliver, deliveries) = mpsc::channel(1);
             let Started {
                 guard,
                 life,
                 stage,
                 addressee,
             } = aura_guard::life::start(config, deliveries)?;
-            let serve_link = ServeLink::new(addressee, stage, deliver)?;
-            serve_link.relink(generation, link)?;
-            tokio::spawn(Arc::clone(&serve_link).push());
+            let link = ServeLink::new(addressee, stage, deliver)?;
+            tokio::spawn(Arc::clone(&link).push());
+            let (give, mut ports) = mpsc::channel(1);
+            std::thread::Builder::new()
+                .name("handover".to_owned())
+                .spawn(move || handover::follow(&path, &link, &give))?;
 
-            let server =
-                korea::server::Server::on(std::net::TcpListener::from(listener), &envelope)?;
-            let limits = guard.limits();
-            tracing::info!(address = %server.local_addr(), generation, "guarding");
-            let (stopping, stop) = tokio::sync::oneshot::channel();
-            let following = tokio::spawn(async move {
-                let outcome = stopped(&mut receiver, |generation, link| {
-                    serve_link
-                        .relink(generation, link)
-                        .map_err(|error| error.to_string())
-                })
-                .await;
-                let _ = stopping.send(());
-                outcome
+            let stopping = stopped(Receiver::new(control)?, |_| {
+                Err("a socket for the guard from its supervisor".into())
             });
-            let shutdown = async move {
-                let _ = stop.await;
+            tokio::pin!(stopping, life);
+            let (closing, closed) = watch::channel(false);
+            let mut servers = JoinSet::new();
+            let outcome = loop {
+                tokio::select! {
+                    outcome = &mut stopping => break outcome,
+                    ended = &mut life => return Err(format!("the guard ended: {ended}").into()),
+                    Some(served) = servers.join_next() => served??,
+                    port = ports.recv() => {
+                        let Port { listener, over } =
+                            port.ok_or("the thread of the port of the guard ended")?;
+                        let server = Server::on(listener.into(), &envelope)?;
+                        tracing::info!(address = %server.local_addr(), "guarding");
+                        let guard = guard.clone();
+                        let limits = guard.limits();
+                        let mut closed = closed.clone();
+                        servers.spawn(async move {
+                            let shutdown = async move {
+                                tokio::select! {
+                                    _ = over => {}
+                                    _ = closed.wait_for(|closed| *closed) => {}
+                                }
+                            };
+                            server.serve_http(guard, limits, shutdown).await
+                        });
+                    }
+                }
             };
-            tokio::select! {
-                served = server.serve_http(guard, limits, shutdown) => served?,
-                ended = life => return Err(format!("the guard ended: {ended}").into()),
+            let _ = closing.send(true);
+            while let Some(served) = servers.join_next().await {
+                served??;
             }
-            following.await??;
-            Ok(())
+            outcome
         })
     }
 
-    /// Czeka na SIGTERM, SIGINT albo koniec gniazda sterującego i przez ten czas podaje
-    /// `relink` każde nowe łącze od nadzorcy.
-    async fn stopped(
-        receiver: &mut Receiver,
-        mut relink: impl FnMut(u64, OwnedFd) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let signals = |kind| signal(kind).map_err(|error| error.to_string());
-        let mut terminate = signals(SignalKind::terminate())?;
-        let mut interrupt = signals(SignalKind::interrupt())?;
+    /// Czeka na SIGTERM, SIGINT albo koniec gniazda sterującego i przez ten czas podaje `take`
+    /// każdą wiadomość nadzorcy.
+    async fn stopped(mut receiver: Receiver, mut take: impl FnMut(Control) -> Outcome) -> Outcome {
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
         loop {
             tokio::select! {
                 _ = terminate.recv() => break,
                 _ = interrupt.recv() => break,
-                message = receiver.next() => match message.map_err(|error| error.to_string())? {
-                    Some(Control::Relink { generation, link }) => {
-                        relink(generation, link)?;
-                        tracing::info!(generation, "a new link");
-                    }
-                    Some(Control::Start { .. }) => {
-                        return Err("a second start from the supervisor".to_owned());
-                    }
+                message = receiver.next() => match message? {
+                    Some(message) => take(message)?,
                     None => {
                         tracing::info!("the supervisor is gone");
                         break;
@@ -303,8 +372,8 @@ mod cell {
 
     /// Źródło raportu według ustawień; configfs montuje tylko, gdy operator na to pozwolił, a configfs
     /// jeszcze nie ma.
-    fn reporter() -> Result<Reporter, Box<dyn std::error::Error>> {
-        let source = config::source(|name| std::env::var(name).ok())?;
+    fn reporter() -> Result<Reporter, Failure> {
+        let source = config::source(variable)?;
         let Source::Tsm { mount } = source else {
             tracing::info!("dev reports, without a TEE");
             return Ok(Reporter::Dev);
@@ -320,47 +389,5 @@ mod cell {
         tracing::info!(platform = tsm.platform().name(), "configfs-tsm");
 
         Ok(Reporter::Tsm(tsm))
-    }
-
-    async fn run(
-        [(socket, port), (probe, probe_port)]: [(OwnedFd, u16); 2],
-        cell: Arc<Cell>,
-        mut receiver: Receiver,
-        generation: u64,
-    ) -> Outcome {
-        // Dziecko nigdy nie wiąże portu samo: gniazda od nadzorcy albo błąd.
-        let listener = server::inherited(socket, port)?;
-        let probe = server::inherited(probe, probe_port)?;
-        let address = listener.local_addr()?;
-        tracing::info!(%address, generation, platform = cell.reporter.platform().name(), "serving");
-
-        let (stopping, stop) = tokio::sync::oneshot::channel();
-        let inbox = Arc::clone(&cell.inbox);
-        tokio::spawn(Arc::clone(&inbox).follow());
-        let following = tokio::spawn(async move {
-            let outcome = stopped(&mut receiver, |generation, link| {
-                inbox
-                    .link
-                    .relink(generation, link)
-                    .map_err(|error| error.to_string())
-            })
-            .await;
-            let _ = stopping.send(());
-            outcome
-        });
-        let shutdown = async move {
-            let _ = stop.await;
-        };
-
-        let limits = Limits {
-            pod_probes: config::pod_probes(variable)?,
-            ..Limits::CELL
-        };
-        server::serve(listener, probe, cell, limits, shutdown).await?;
-        following
-            .await
-            .map_err(|error| format!("the control of the child: {error}"))??;
-
-        Ok(())
     }
 }

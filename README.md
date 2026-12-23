@@ -27,13 +27,32 @@ i daje `CAP_SYS_ADMIN`. Tylko wtedy komórka montuje configfs w `/sys/kernel/con
 przemontowania `/sys`. Bez tego ustawienia brak configfs-tsm to błąd startu. Oba warianty czekają
 na sprawdzenie na sprzęcie (open.typ w aura-spec).
 
+Kontener strażnika działa jako osobny użytkownik 64792, bez roota i bez capabilities, z własnym
+limitem pamięci i procesora. Nie potrzebuje configfs ani żadnych uprawnień.
+
+## Dwa kontenery
+
+Obraz jest jeden, a kontenery w podzie dwa, oba natywne sidecary:
+- kontener komórki (`aura-cell`) daje raport, przyjmuje sekrety, odpowiada sondom kubeleta i trzyma
+  porty;
+- kontener strażnika (`aura-cell guard`) przyjmuje wywołania usługi.
+
+Osobny kontener znaczy: brak pamięci albo awaria w strażniku, którego wejście jest publiczne, nie
+zabiera raportu ani trzymanych portów, a kod strażnika nie działa jako root i nie widzi klucza
+oferty ani klucza TLS komórki. Kubelet uruchamia je po kolei: komórkę, po jej sondzie startu
+strażnika, po jego sondzie startu program najemcy.
+
+Oba kontenery dostają od operatora tę samą konfigurację strażnika i czytają ją tą samą funkcją.
+Strażnik na niej działa, a `serve` bierze z niej adresata sekretów i podaje klucz stanu tylko
+strażnikowi, który mówi dokładnie to samo (najem, usługa, epoka, skrót konfiguracji, nadawca).
+
 ## Ustawienia
 
 | zmienna | znaczenie |
 | --- | --- |
 | `AURA_CELL_LEASE` | najem komórki, `owner/dseq/gseq/oseq/provider` (wymagany, niżej) |
-| `AURA_CELL_MANIFEST_SERVICE` | usługa manifestu poda; dostają ją strażnik i `serve`, nigdy program, a bez niej strażnik się nie uruchamia |
-| `AURA_CELL_GUARD_MEMORY` | limit pamięci kontenera strażnika w bajtach; liczy z niego swoje granice strażnik, a bez niej się nie uruchamia |
+| `AURA_CELL_MANIFEST_SERVICE` | usługa manifestu poda (wymagana); strażnik porównuje ją z wiązaniem usługi |
+| `AURA_CELL_GUARD_MEMORY` | limit pamięci kontenera strażnika w bajtach (wymagany); strażnik liczy z niego swoje granice |
 | `AURA_CELL_DEV=1` | raport dev bez TEE: `DEV\0` i 64 bajty `report_data` (klasa `aura-dev-runc` localnetu) |
 | `AURA_CELL_MOUNT_CONFIGFS=1` | montaż configfs, gdy go nie ma (tylko z `CAP_SYS_ADMIN` od operatora) |
 
@@ -132,88 +151,98 @@ nazwy certyfikatu nie sprawdza. Dlatego certyfikat nie kończy się nigdy (`notA
 Kod komórki działa tylko na Linuksie (gniazda `SOCK_SEQPACKET`, `prctl`, `/proc`). Na innym
 systemie `aura-cell` kończy się od razu błędem.
 
-`aura-cell` bez argumentów to nadzorca, PID 1 kontenera. Pierwszy krok to porty: wiąże port
-komórki 8790 (jak wyżej), port strażnika 791 i port sondy 792, wszystkie na `[::]` dual-stack bez
-`SO_REUSEPORT`, i trzyma te gniazda przez całe życie kontenera; nieudane wiązanie kończy start.
-Potem czyta ustawienia (najem, źródło raportów, środowisko strażnika i całą jego konfigurację, tak
-jak przeczyta ją strażnik): zła konfiguracja kończy start błędem bez dziecka. Dzieci to ten sam
-plik wykonywalny: `aura-cell serve` podaje raporty i odpowiada sondom (dostaje gniazdo komórki
-i gniazdo sondy), a `aura-cell guard` to strażnik. Bez nadzorcy port byłby wolny od awarii dziecka
-do restartu kontenera przez kubelet, a proces najemcy, który dzieli sieć poda, mógłby go wtedy
-zająć i odpowiadać jako komórka, jako strażnik albo jako `serve` sondom. Numer poniżej 1024 sam
-tego nie zabrania, dopóki pod pozwala procesom bez roota wiązać takie porty
-(`net.ipv4.ip_unprivileged_port_start = 0`, tak jest na localnecie; `1024` przychodzi w K17 S5.6).
+Każdy kontener ma nadzorcę, PID 1, i jedno dziecko z tego samego pliku wykonywalnego.
 
-`aura-cell guard` to strażnik aury (crate `aura-guard`, AF-Q278) w jednej binarce z komórką.
-Konfigurację czyta ze swojego środowiska, wywołania przyjmuje na listenerze od nadzorcy, a klucz
-stanu dostaje od `serve` łączem: `serve` otwiera pakiet funkcją `open_in_cell` SDK aury kluczem
-HPKE oferty i podaje strażnikowi klucz stanu i punkt kontrolny z warunkami pakietu. Stan strażnika i jego
-adresata (najem, usługa, skrót konfiguracji, nadawca, epoka) łącze niesie do `serve` od razu
-i po każdej zmianie. Koniec życia strażnika, którego sam nie naprawi, kończy dziecko; nadzorca
-uruchamia nowe z nowym łączem i nowym kluczem oferty.
+`aura-cell` bez argumentów to nadzorca komórki. Pierwszy krok to porty: wiąże port komórki 8790
+(jak wyżej), port strażnika 791 i port sondy 792, wszystkie na `[::]` dual-stack bez
+`SO_REUSEPORT`, i trzyma te gniazda przez całe życie kontenera. Bez nadzorcy port byłby wolny od
+awarii dziecka do restartu kontenera przez kubelet, a proces najemcy, który dzieli sieć poda,
+mógłby go wtedy zająć i odpowiadać jako komórka, jako strażnik albo jako `serve` sondom. Numer
+poniżej 1024 sam tego nie zabrania, dopóki pod pozwala procesom bez roota wiązać takie porty
+(`net.ipv4.ip_unprivileged_port_start = 0`, tak jest na localnecie).
 
-Każde dziecko dostaje jako fd 0 swój koniec gniazda sterującego `AF_UNIX`/`SOCK_SEQPACKET`
-(`control`), jedynego kanału z nadzorcą. aura-cell nie ma kodu `unsafe` (`unsafe_code =
-"forbid"`), a std przekazuje dziecku bez `pre_exec` tylko deskryptory 0–2; resztę deskryptorów
-nadzorca wysyła przez gniazdo sterujące (SCM_RIGHTS):
-- `Start` raz po starcie: nasłuchujące gniazdo dziecka i jego koniec łącza `serve` ↔ strażnik;
-- `Relink` przy każdym restarcie drugiego dziecka: nowy koniec łącza.
+Zajęty port komórki albo sondy kończy start. Na port strażnika nadzorca czeka i próbuje co 100 ms,
+bo po restarcie kontenera komórki trzyma go jeszcze przez chwilę strażnik; raport i sonda startu
+działają w tym czasie normalnie. Potem nadzorca czyta ustawienia (źródło raportów i całą
+konfigurację strażnika): zła kończy start błędem bez dziecka. Dziecko `aura-cell serve` podaje
+raporty, przyjmuje sekrety i odpowiada sondom.
 
-Wiadomość ma stałe 10 bajtów (wersja, rodzaj, generacja łącza) i dokładną liczbę deskryptorów.
-Dziecko bierze je z `MSG_CMSG_CLOEXEC`, odrzuca wiadomość uciętą, o złej długości, wersji,
-rodzaju albo liczbie deskryptorów i sprawdza rodzaj gniazd (`SO_TYPE`, `SO_DOMAIN`,
-`SO_ACCEPTCONN`). `serve` przyjmuje listener tylko na porcie komórki i nigdy nie wiąże portu samo.
-Nadzorca wysyła bez czekania i bez SIGPIPE; dziecko, które nie odbiera, zabija.
+`aura-cell guard` to nadzorca strażnika. Portu nie trzyma. Zakłada raz katalog pliku tokenu
+i nadzoruje dziecko `aura-cell guard serve`, czyli strażnika aury (crate `aura-guard`, AF-Q278).
+Koniec życia strażnika, którego sam nie naprawi, kończy dziecko; nadzorca uruchamia nowe z nowym
+łączem i nowym kluczem oferty.
 
-Łącze jest jedno na parę dzieci. Przy starcie dziecka nadzorca zakłada nową parę: jeden koniec
-dostaje nowe dziecko, drugi działające rodzeństwo. Gdy rodzeństwo nie działa, nadzorca drugi
-koniec zamyka. Nadzorca nie trzyma żadnego końca łącza, więc śmierć jednego dziecka to od razu
-koniec pliku u drugiego.
+Dziecko dostaje jako fd 0 swój koniec gniazda sterującego `AF_UNIX`/`SOCK_SEQPACKET` (`control`),
+jedynego kanału z nadzorcą. aura-cell nie ma kodu `unsafe` (`unsafe_code = "forbid"`), a std
+przekazuje dziecku bez `pre_exec` tylko deskryptory 0–2; gniazda nasłuchujące nadzorca wysyła przez
+gniazdo sterujące (SCM_RIGHTS):
+- `Cell` raz po starcie `serve`: gniazdo komórki i gniazdo sondy;
+- `Guard` raz, gdy port strażnika jest związany: jego gniazdo.
 
-Nadzorca nie obsługuje połączeń i nie czyta łącza. Każde dziecko ma własną przerwę: dziecko, które
-się skończy albo w ogóle nie wystartuje (np. brak procesów albo pamięci na `fork`), wraca po
-100 ms, dwa razy dłuższej przerwie po każdej kolejnej szybkiej awarii, najwyżej 5 s, i znów po
-100 ms po minucie pracy. Restart jednego dziecka nie rusza drugiego ani portów. Każdy restart
-trafia do dziennika z licznikiem. Połączenie z przerwy czeka w kolejce gniazda na nowe dziecko.
-SIGTERM i SIGINT nadzorca daje najpierw `serve`, potem strażnikowi, czeka na każde najwyżej 10 s,
-potem je zabija i kończy się. Jako PID 1 zbiera każde dziecko, które się skończy.
+Wiadomość ma stałe 2 bajty (wersja, rodzaj) i dokładną liczbę deskryptorów. Odbiorca bierze je
+z `MSG_CMSG_CLOEXEC`, odrzuca wiadomość uciętą, o złej długości, wersji, rodzaju albo liczbie
+deskryptorów i sprawdza rodzaj gniazd (`SO_TYPE`, `SO_DOMAIN`, `SO_ACCEPTCONN`). `serve` przyjmuje
+gniazda tylko na portach komórki i sondy i nigdy nie wiąże portu samo. Dziecko strażnika nie
+dostaje od nadzorcy nic. Nadzorca wysyła bez czekania i bez SIGPIPE; dziecko, które nie odbiera,
+zabija.
 
-Dziecko dostaje środowisko jawną listą, nic poza nią nie dziedziczy:
-- `serve`: każda zmienna `AURA_CELL_*` poza portami i `AURA_CELL_PORT` z portem związanym;
-- strażnik: każda zmienna z przedrostkiem `AURA_GUARD_`, `KOREA_SERVER_` albo `KOREA_CALLER_`,
-  `AURA_CELL_LEASE`, `AURA_CELL_MANIFEST_SERVICE`, `AURA_CELL_GUARD_MEMORY`
-  i `KOREA_SERVER_LISTEN=[::]:<port strażnika>`
-  (adres programu za strażnikiem to `AURA_GUARD_UPSTREAM`, a skrót programu
-  `AURA_GUARD_WORKLOAD_DIGEST`, oba z koperty). Ten adres ustawia tylko
-  komórka (operator, który go poda, kończy start błędem), więc wchodzi do skrótu konfiguracji
-  strażnika liczonego przez nadawcę.
+Nadzorca nie obsługuje połączeń. Dziecko, które się skończy albo w ogóle nie wystartuje (np. brak
+procesów albo pamięci na `fork`), wraca po 100 ms, dwa razy dłuższej przerwie po każdej kolejnej
+szybkiej awarii, najwyżej 5 s, i znów po 100 ms po minucie pracy. Restart nie rusza portów i trafia
+do dziennika z licznikiem. Połączenie z przerwy czeka w kolejce gniazda na nowe dziecko. SIGTERM
+i SIGINT nadzorca podaje dziecku, czeka najwyżej 10 s, potem je zabija i kończy się. Jako PID 1
+zbiera każde dziecko, które się skończy.
 
-Pierwszy krok każdego dziecka to `PR_SET_DUMPABLE` 0 (bez zrzutów pamięci, `ptrace` i odczytu
-`/proc/<pid>/environ` przez inne procesy tego użytkownika) i `oom_score_adj` 1000, więc przy braku
-pamięci pada dziecko, a nie nadzorca. Klucz TLS powstaje w `serve`, więc po restarcie jest nowy;
-klient i tak przypina klucz z raportu do swojego nonce. Gdy pada sam nadzorca, kontener
-restartuje kubelet i okno zostaje jak bez nadzorcy, ale nadzorca nie przyjmuje żadnego wejścia
-z sieci.
+Dziecko dostaje środowisko jawną listą, nic poza nią nie dziedziczy: każda zmienna `AURA_CELL_*`
+i każda z przedrostkiem `AURA_GUARD_`, `KOREA_SERVER_` albo `KOREA_CALLER_`, a w `serve` zamiast
+ustawień portów porty związane. `KOREA_SERVER_LISTEN=[::]:791` dokłada sobie sama komórka
+(operator, który go poda, kończy start błędem), więc wchodzi do skrótu konfiguracji strażnika
+liczonego przez nadawcę.
 
-`AURA_CELL_PORT`, `AURA_CELL_GUARD_PORT` i `AURA_CELL_PROBE_PORT` zmieniają porty tylko w buildzie
-testów (`debug_assertions`): mierzony obraz (`--release`) zawsze słucha na 8790, 791 i 792, więc ani
-operator, ani provider nie przesunie portu, który potem zająłby najemca. `0` to port od systemu,
-zgłoszony w wierszu `holding the ports` (pola `port`, `guard_port` i `probe_port`): nadzorca wiąże
-go od razu i podaje dzieciom, więc test nadzorcy nie trzyma numeru portu, którego nikt nie związał.
-`serve` przy `0` odmawia: port zna tylko nadzorca. Tak samo tylko w buildzie testów
-`AURA_CELL_POD_PROBES=1` pozwala pytać port sondy z pętli zwrotnej.
+Nadzorcy i dzieci mają `PR_SET_DUMPABLE` 0 (bez zrzutów pamięci, `ptrace` i odczytu
+`/proc/<pid>/environ` przez inne procesy tego użytkownika), a binarka w obrazie nie ma prawa
+odczytu, więc proces jest taki od pierwszej instrukcji. Dziecko ustawia sobie `oom_score_adj` 1000,
+żeby przy braku pamięci padło ono, a nie nadzorca; dziecko bez roota, którego binarki nie da się
+czytać, nie ma do tego prawa i wtedy decyduje jądro. Klucz TLS powstaje w `serve`, więc po
+restarcie jest nowy; klient i tak przypina klucz z raportu do swojego nonce. Gdy pada sam nadzorca,
+kontener restartuje kubelet i okno zostaje jak bez nadzorcy, ale nadzorca nie przyjmuje żadnego
+wejścia z sieci.
+
+Ustawienia tylko dla buildu testów (`debug_assertions`): `AURA_CELL_PORT`, `AURA_CELL_GUARD_PORT`,
+`AURA_CELL_PROBE_PORT`, `AURA_CELL_SOCKET`, `AURA_CELL_GUARD_USER` i `AURA_CELL_POD_PROBES=1`
+(sonda z pętli zwrotnej). Mierzony obraz (`--release`) ma te wartości na stałe, więc ani operator,
+ani provider nie przesunie portu, który potem zająłby najemca, ani nie wskaże innego użytkownika
+jako strażnika. Port `0` to port od systemu, zgłoszony w dzienniku; `serve` przy `0` odmawia, bo
+port zna tylko nadzorca.
+
+## Przekazanie portu i łącze
+
+Kontenery mają wspólny wolumen w pamięci z jednym gniazdem `/run/aura-cell/cell.sock`
+(`SOCK_SEQPACKET`). Zakłada je `serve`; strażnik montuje wolumen tylko do odczytu, a najemca wcale.
+Strażnik się łączy, `serve` sprawdza jego użytkownika (`SO_PEERCRED`, tylko 64792) i podaje mu
+gniazdo portu 791 wiadomością `Guard`. Dalej to samo połączenie jest łączem (`link`):
+- strażnik podaje na nim swój stan i adresata (najem, usługa, skrót konfiguracji, nadawca, epoka)
+  od razu i po każdej zmianie;
+- `serve` otwiera pakiet funkcją `open_in_cell` SDK aury kluczem HPKE oferty i podaje strażnikowi
+  klucz stanu i punkt kontrolny z warunkami pakietu, a strażnik odpowiada wynikiem.
+
+Połączenie jest jedno naraz; każde to następna generacja łącza. Śmierć jednej strony to od razu
+koniec łącza u drugiej. Strażnik przestaje wtedy przyjmować na porcie i zamyka go (najpóźniej po
+`shutdown_notice` swojego serwera, 1 s), zaczęte wywołania kończy i łączy się od nowa. Jego stan
+i klucz zostają: restart samego `serve` nie wymaga nowej dostawy.
 
 ## Sonda
 
 Sondy kubeleta to `httpGet` na port sondy 792 na adresie poda (`status.podIP`), bez exec: start
 procesu sondy w kontenerze przez runc przy CPU `100m` i dławieniu cgroup nie mieścił się w limicie
 kubeleta. Odpowiada `serve`, zwykłym HTTP/1.1, w osobnym zadaniu z własnymi limitami:
-- `GET /started` (sonda startu): 200 `ok`, gdy `serve` ma łącze ze strażnikiem, inaczej 503
-  `the cell has not started: no guard`. Port sondy odpowiada dopiero, gdy `serve` zbudował serwer
-  TLS i jego pętla przyjmuje połączenia, więc `ok` dowodzi też, że TLS `serve` wstał. Kolejka
-  gniazda nadzorcy przyjmuje TCP także w przerwie dziecka, ale nikt na nim nie odpowiada, więc
-  sonda kończy się limitem kubeleta, a nie sukcesem. Śmierć strażnika to koniec łącza u `serve`
-  (503), a nowe łącze od nadzorcy znowu 200;
+- `GET /started` (sonda startu komórki): zawsze 200 `ok`. Port sondy odpowiada dopiero, gdy `serve`
+  zbudował serwer TLS i jego pętla przyjmuje połączenia, więc `ok` dowodzi, że TLS `serve` wstał.
+  Kolejka gniazda nadzorcy przyjmuje TCP także w przerwie dziecka, ale nikt na nim nie odpowiada,
+  więc sonda kończy się limitem kubeleta, a nie sukcesem. Na strażnika nie czeka, bo kubelet
+  uruchamia jego kontener dopiero po niej;
+- `GET /guarded` (sonda startu strażnika): 200 `ok`, gdy `serve` ma łącze ze strażnikiem, inaczej
+  503 `the cell has no guard`. Program najemcy startuje dopiero po niej;
 - `GET /ready` (sonda gotowości): 200 `ok`, gdy strażnik tego najmu ma klucz stanu, a wiązanie
   usługi wskazuje tego strażnika, inaczej 503
   `the cell is not ready: <powód>` z zamkniętej listy (np. `the guard holds no state key`), bez
@@ -222,7 +251,7 @@ kubeleta. Odpowiada `serve`, zwykłym HTTP/1.1, w osobnym zadaniu z własnymi li
 - inne ścieżki 404, inne metody 405, nigdy 3xx (kubelet bierze 3xx za sukces). Ciała żądania
   `serve` nie czyta.
 
-Limity portu sondy: najwyżej 128 rozmów naraz i 2 z jednego źródła (kolejne `serve` zamyka od
+Limity portu sondy: najwyżej 128 rozmów naraz i 4 z jednego źródła (kolejne `serve` zamyka od
 razu; źródło to adres IPv4 albo pełny adres IPv6, nie sieć /64 jak na porcie komórki),
 bufor żądania 8 KiB, nagłówki i cała rozmowa najwyżej 1 s, bez keep-alive. Rozmowy sondy nie
 zajmują miejsc ruchu TLS. Połączenia z samego poda (pętla zwrotna, adres łącza lokalnego, adres

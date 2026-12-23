@@ -8,12 +8,13 @@ use thiserror::Error;
 use crate::guard_link::GuardLink;
 use crate::link::{GuardStage, Ready};
 use crate::ready::NotReady;
-use crate::secrets::{Offers, Opener};
-use aura_chain_sdk::cell::lease::Lease;
+use crate::secrets::{Offers, Opener, Recipient};
 
-/// Skrzynka sekretów `serve`: łącze ze strażnikiem i klucze ofert.
+/// Skrzynka sekretów `serve`: adresat pakietów, łącze ze strażnikiem i klucze ofert.
 #[derive(Debug)]
 pub struct Inbox {
+    /// Strażnik tej komórki, złożony z jej własnego środowiska: tylko jemu `serve` podaje klucze.
+    pub recipient: Recipient,
     pub link: Arc<GuardLink>,
     pub offers: Offers,
 }
@@ -25,8 +26,8 @@ pub enum Unavailable {
     NoGuard,
     #[error("{}", NotReady::NoState)]
     NoState,
-    #[error("{}", NotReady::OtherLease)]
-    OtherLease,
+    #[error("{}", NotReady::OtherGuard)]
+    OtherGuard,
 }
 
 impl From<Unavailable> for NotReady {
@@ -34,14 +35,15 @@ impl From<Unavailable> for NotReady {
         match why {
             Unavailable::NoGuard => NotReady::NoGuard,
             Unavailable::NoState => NotReady::NoState,
-            Unavailable::OtherLease => NotReady::OtherLease,
+            Unavailable::OtherGuard => NotReady::OtherGuard,
         }
     }
 }
 
 impl Inbox {
-    pub fn new(link: Arc<GuardLink>, opener: Arc<dyn Opener>) -> Inbox {
+    pub fn new(recipient: Recipient, link: Arc<GuardLink>, opener: Arc<dyn Opener>) -> Inbox {
         Inbox {
+            recipient,
             link,
             offers: Offers::new(opener),
         }
@@ -66,15 +68,17 @@ impl Inbox {
         }
     }
 
-    /// Generacja łącza i stan strażnika, gdy strażnik jest, podał stan i jest strażnikiem najmu
-    /// `lease` tej komórki (M8 przeglądu planu S4).
-    pub fn ready(&self, lease: &Lease) -> Result<(u64, Ready), Unavailable> {
+    /// Generacja łącza i stan strażnika, gdy strażnik jest, podał stan i jest strażnikiem tej
+    /// komórki: jego najem, usługa, epoka, skrót konfiguracji i nadawca są dokładnie takie jak
+    /// w środowisku `serve` (M8 przeglądu planu S4). Strażnik biegnie w osobnym kontenerze, więc
+    /// samo łącze nie mówi, że oba kontenery dostały tę samą konfigurację.
+    pub fn ready(&self) -> Result<(u64, Ready), Unavailable> {
         let state = self.link.state();
         let state = state.borrow();
         let linked = state.as_ref().ok_or(Unavailable::NoGuard)?;
         let ready = linked.ready.as_ref().ok_or(Unavailable::NoState)?;
-        if ready.lease != *lease {
-            return Err(Unavailable::OtherLease);
+        if Recipient::told(ready) != self.recipient {
+            return Err(Unavailable::OtherGuard);
         }
         Ok((linked.generation, ready.clone()))
     }
@@ -82,8 +86,8 @@ impl Inbox {
     /// Czy strażnik tej komórki ma klucz stanu (H1 przeglądu planu S4) i wiązanie usługi wskazuje
     /// jego (FW-316): każdy stan po [`GuardStage::AwaitingSecrets`] poza [`GuardStage::Unbound`];
     /// inaczej powód.
-    pub fn readiness(&self, lease: &Lease) -> Result<(), NotReady> {
-        match self.ready(lease) {
+    pub fn readiness(&self) -> Result<(), NotReady> {
+        match self.ready() {
             Ok((_, ready)) if ready.stage == GuardStage::AwaitingSecrets => {
                 Err(NotReady::NoStateKey)
             }

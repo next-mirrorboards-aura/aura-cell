@@ -31,7 +31,10 @@ cargo build --release --locked --offline --target "$target" \
 rootfs=/tmp/rootfs
 mkdir -p "$rootfs/usr/local/bin"
 cp "/tmp/target/$target/release/aura-cell" "$rootfs/usr/local/bin/aura-cell"
-chmod 0755 "$rootfs/usr" "$rootfs/usr/local" "$rootfs/usr/local/bin" "$rootfs/usr/local/bin/aura-cell"
+chmod 0755 "$rootfs/usr" "$rootfs/usr/local" "$rootfs/usr/local/bin"
+# Bez prawa odczytu jądro nie robi zrzutów pamięci procesu od pierwszej instrukcji i nie pozwala go
+# podejrzeć innym procesom tego użytkownika, zanim aura-cell sama o to zadba.
+chmod 0111 "$rootfs/usr/local/bin/aura-cell"
 
 oci=/tmp/oci
 blobs=$oci/blobs/sha256

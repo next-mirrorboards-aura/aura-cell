@@ -19,8 +19,11 @@
 //!
 //! Sondom `httpGet` kubeleta `serve` odpowiada osobno, na porcie sondy, zwykłym HTTP/1.1 bez TLS
 //! ([`answer_probes`]):
-//! - `GET /started` ([`STARTED_PATH`]): 200 `ok`, gdy `serve` ma łącze ze strażnikiem, inaczej
-//!   503 [`NOT_STARTED`]; port sondy odpowiada dopiero, gdy serwer TLS przyjmuje połączenia;
+//! - `GET /started` ([`STARTED_PATH`]), sonda startu kontenera komórki: zawsze 200 `ok`; port
+//!   sondy odpowiada dopiero, gdy serwer TLS przyjmuje połączenia. Nie czeka na strażnika, bo
+//!   kubelet uruchamia jego kontener dopiero po niej;
+//! - `GET /guarded` ([`GUARDED_PATH`]), sonda startu kontenera strażnika: 200 `ok`, gdy `serve` ma
+//!   łącze ze strażnikiem ([`crate::handover`]), inaczej 503 [`NOT_GUARDED`];
 //! - `GET /ready` ([`READY_PATH`]): 200 `ok`, gdy strażnik tego najmu ma klucz stanu (H1 przeglądu
 //!   planu S4), inaczej 503 `the cell is not ready: <powód>` z listy ([`NotReady`]);
 //! - inne ścieżki 404, inne metody 405, nigdy 3xx (kubelet bierze 3xx za sukces).
@@ -65,7 +68,6 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
-use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::cell::report_data::{nonce_data, secrets_data};
 use mirrorboards_chain_sdk::envelope::Suite;
 
@@ -95,17 +97,20 @@ pub const MAX_BODY: usize = 4096;
 /// Najdłuższe całe połączenie: raport idzie w ułamku sekundy, a TDX przez QGS w kilka sekund.
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Ścieżka sondy startu (`ProbeStartedPath` w SDK Go).
+/// Ścieżka sondy startu komórki (`ProbeStartedPath` w SDK Go).
 pub const STARTED_PATH: &str = "/started";
+
+/// Ścieżka sondy startu strażnika (`ProbeGuardedPath` w SDK Go).
+pub const GUARDED_PATH: &str = "/guarded";
 
 /// Ścieżka sondy gotowości (`ProbeReadyPath` w SDK Go).
 pub const READY_PATH: &str = "/ready";
 
-/// Ciało 200 obu sond.
+/// Ciało 200 każdej sondy.
 pub const PROBE_OK: &str = "ok";
 
-/// Ciało 503 sondy startu: `serve` nie ma łącza ze strażnikiem.
-pub const NOT_STARTED: &str = "the cell has not started: no guard";
+/// Ciało 503 sondy startu strażnika: `serve` nie ma z nim łącza.
+pub const NOT_GUARDED: &str = "the cell has no guard";
 
 /// Przedrostek ciała 503 sondy gotowości; za nim idzie zdanie [`NotReady`].
 pub const NOT_READY: &str = "the cell is not ready: ";
@@ -115,8 +120,9 @@ pub const NOT_READY: &str = "the cell is not ready: ";
 pub const MAX_PROBES: usize = 128;
 
 /// Najwięcej rozmów sondy naraz z jednego źródła ([`Source::of_probe`], IPv6 po pełnym adresie):
-/// kubelet to jedno źródło z dwiema sondami.
-pub const MAX_PROBES_PER_SOURCE: usize = 2;
+/// kubelet to jedno źródło z trzema sondami, a jedno miejsce jest na sondę, która jeszcze kończy
+/// rozmowę.
+pub const MAX_PROBES_PER_SOURCE: usize = 4;
 
 /// Najdłuższa rozmowa sondy: żądanie i odpowiedź; kubelet czeka najwyżej 2 s.
 pub const PROBE_CONNECTION: Duration = Duration::from_secs(1);
@@ -212,7 +218,7 @@ pub fn bind(port: u16) -> io::Result<socket2::Socket> {
 }
 
 /// Gniazdo sondy na `port`, jak [`bind`] (dual-stack, bez `SO_REUSEPORT`): kubelet łączy się
-/// z adresem poda ze `status.podIP`. Kolejka 16: kubelet ma dwie sondy.
+/// z adresem poda ze `status.podIP`. Kolejka 16: kubelet ma trzy sondy.
 pub fn bind_probe(port: u16) -> io::Result<socket2::Socket> {
     bind_with(port, 16)
 }
@@ -265,9 +271,7 @@ fn dual_stack(port: u16) -> io::Result<socket2::Socket> {
 pub struct Cell {
     pub reporter: Reporter,
     pub binding: Binding,
-    /// Najem komórki z `AURA_CELL_LEASE`, który wiąże każdy raport.
-    pub lease: Lease,
-    /// Łącze ze strażnikiem i klucze ofert.
+    /// Adresat pakietów (jego najem wiąże każdy raport), łącze ze strażnikiem i klucze ofert.
     pub inbox: Arc<Inbox>,
     /// Adresy interfejsów poda: połączenie z nich to sam pod ([`Source`]).
     pub pod: PodAddresses,
@@ -505,15 +509,16 @@ impl ProbeSeats {
     }
 }
 
-/// Odpowiedź na żądanie sondy: [`STARTED_PATH`] i [`READY_PATH`] tylko `GET`, ciała żądania nie
+/// Odpowiedź na żądanie sondy: [`STARTED_PATH`], [`GUARDED_PATH`] i [`READY_PATH`] tylko `GET`, ciała żądania nie
 /// czyta. 200 [`PROBE_OK`], 503 ze zdaniem z listy, 404 albo 405; nigdy 3xx.
 fn probe_response<B>(cell: &Cell, request: &Request<B>) -> Response<Full<Bytes>> {
     match (request.uri().path(), request.method()) {
-        (STARTED_PATH, &Method::GET) => match cell.inbox.link.state().borrow().is_some() {
+        (STARTED_PATH, &Method::GET) => text(StatusCode::OK, PROBE_OK),
+        (GUARDED_PATH, &Method::GET) => match cell.inbox.link.state().borrow().is_some() {
             true => text(StatusCode::OK, PROBE_OK),
-            false => text(StatusCode::SERVICE_UNAVAILABLE, NOT_STARTED),
+            false => text(StatusCode::SERVICE_UNAVAILABLE, NOT_GUARDED),
         },
-        (READY_PATH, &Method::GET) => match cell.inbox.readiness(&cell.lease) {
+        (READY_PATH, &Method::GET) => match cell.inbox.readiness() {
             Ok(()) => text(StatusCode::OK, PROBE_OK),
             Err(why) => respond(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -521,7 +526,7 @@ fn probe_response<B>(cell: &Cell, request: &Request<B>) -> Response<Full<Bytes>>
                 Bytes::from(format!("{NOT_READY}{why}")),
             ),
         },
-        (STARTED_PATH | READY_PATH, _) => {
+        (STARTED_PATH | GUARDED_PATH | READY_PATH, _) => {
             text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         }
         _ => text(StatusCode::NOT_FOUND, "not found"),
@@ -652,8 +657,11 @@ async fn quote(
                 "a report binds the TLS key or secrets, not both",
             );
         }
-        (true, false) => (cell.binding.bound(&cell.lease, &nonce), None),
-        (false, false) => (nonce_data(&cell.lease, &nonce), None),
+        (true, false) => (
+            cell.binding.bound(&cell.inbox.recipient.lease, &nonce),
+            None,
+        ),
+        (false, false) => (nonce_data(&cell.inbox.recipient.lease, &nonce), None),
         (false, true) => {
             if let Some(refusal) = from_the_pod(rules, source) {
                 return refusal;
@@ -661,7 +669,7 @@ async fn quote(
             if !rules.secrets.take(source, Instant::now()) {
                 return too_many("too many reports");
             }
-            let (generation, ready) = match cell.inbox.ready(&cell.lease) {
+            let (generation, _) = match cell.inbox.ready() {
                 Ok(ready) => ready,
                 Err(why) => return unavailable(why),
             };
@@ -672,7 +680,8 @@ async fn quote(
                     return text(StatusCode::SERVICE_UNAVAILABLE, "no offer key");
                 }
             };
-            let report_data = secrets_data(&cell.lease, &ready.service, Suite::One, &key, &nonce);
+            let Recipient { lease, service, .. } = &cell.inbox.recipient;
+            let report_data = secrets_data(lease, service, Suite::One, &key, &nonce);
             (report_data, Some((key, left)))
         }
     };
@@ -739,11 +748,11 @@ async fn secrets(
         return too_many("too many deliveries");
     }
 
-    let (generation, ready) = match cell.inbox.ready(&cell.lease) {
+    let (generation, _) = match cell.inbox.ready() {
         Ok(ready) => ready,
         Err(why) => return unavailable(why),
     };
-    let recipient = Recipient::of(&ready);
+    let recipient = cell.inbox.recipient.clone();
     let (opened, hpke) =
         match cell
             .inbox
@@ -885,9 +894,9 @@ mod tests {
             seats.take(source(1)).unwrap_err(),
             "too many probes from one source"
         );
-        // Wszystkie razem 128: 64 źródła po 2 miejsca, w tym pierwsze.
+        // Wszystkie razem 128: 32 źródła po 4 miejsca, w tym pierwsze.
         let mut held = first;
-        for n in 2..=64 {
+        for n in 2..=32 {
             for _ in 0..MAX_PROBES_PER_SOURCE {
                 held.push(seats.take(source(n)).unwrap());
             }
