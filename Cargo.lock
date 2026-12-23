@@ -198,6 +198,7 @@ dependencies = [
  "buffa-types",
  "bytes",
  "connectrpc",
+ "futures",
  "getrandom 0.4.4",
  "hex",
  "hmac",

@@ -51,7 +51,7 @@ którego nazwa jest skrótem tego najmu.
   i nonce, a odpowiedź niesie jeszcze `"hpke_key"` i `"expires_in"` (sekundy życia klucza).
   `bind_tls` i `secrets` razem to 400. Nieznane pola to 400.
 - `POST /secrets` z pakietem sekretów (`application/octet-stream`, najwyżej 4096 bajtów) otwiera
-  go kluczem oferty i podaje klucz stanu strażnikowi przez łącze. 200 to `{"outcome": "accepted" |
+  go kluczem oferty i podaje klucz stanu i punkt kontrolny strażnikowi przez łącze. 200 to `{"outcome": "accepted" |
   "already_held", "held"}` z dowodem trzymania klucza; 409 `key_held` i 422 pozostałe odmowy
   (`<kod>: <szczegół>`); 503 to brak strażnika albo wynik nieznany.
 - `GET /info` daje `{"tee_platform", "protocol_version": "6", "tls_public_key", "guard"}`;
@@ -146,7 +146,7 @@ tego nie zabrania, dopóki pod pozwala procesom bez roota wiązać takie porty
 `aura-cell guard` to strażnik aury (crate `aura-guard`, AF-Q278) w jednej binarce z komórką.
 Konfigurację czyta ze swojego środowiska, wywołania przyjmuje na listenerze od nadzorcy, a klucz
 stanu dostaje od `serve` łączem: `serve` otwiera pakiet funkcją `open_in_cell` SDK aury kluczem
-HPKE oferty i podaje strażnikowi sam klucz stanu z warunkami pakietu. Stan strażnika i jego
+HPKE oferty i podaje strażnikowi klucz stanu i punkt kontrolny z warunkami pakietu. Stan strażnika i jego
 adresata (najem, usługa, skrót konfiguracji, nadawca, epoka) łącze niesie do `serve` od razu
 i po każdej zmianie. Koniec życia strażnika, którego sam nie naprawi, kończy dziecko; nadzorca
 uruchamia nowe z nowym łączem i nowym kluczem oferty.

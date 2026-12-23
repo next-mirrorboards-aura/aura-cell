@@ -168,6 +168,7 @@ impl ServeLink {
             config_hash,
             sender,
             hpke,
+            checkpoint,
             service,
             lease,
         } = deliver;
@@ -175,6 +176,7 @@ impl ServeLink {
         let delivery = Delivery {
             key: DeliveredKey {
                 key,
+                checkpoint,
                 terms: Terms {
                     epoch,
                     issued_at,
@@ -296,6 +298,7 @@ mod tests {
             config_hash: [4; 32],
             sender: sender(),
             hpke: [0x4b; 32],
+            checkpoint: crate::secrets::tests::fresh(),
             service: echo(),
             lease: Lease::parse(LEASE).unwrap(),
         }))

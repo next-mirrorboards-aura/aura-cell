@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::cell::report_data::Service;
+use aura_chain_sdk::checkpoint;
 use aura_chain_sdk::secrets::{
     self, HpkeSecret, OpenError, Refused, SenderKey, SystemRandom, open_in_cell,
 };
@@ -65,6 +66,8 @@ impl Recipient {
 pub struct Opened {
     /// Klucz stanu, na stercie.
     pub key: Box<Zeroizing<[u8; 32]>>,
+    /// Świeży punkt kontrolny aury (FW-332).
+    pub checkpoint: checkpoint::Delivered,
     /// Czas podpisu pakietu, sekundy Unix.
     pub issued_at: u64,
     /// Najmniejsza wysokość aury z pakietu.
@@ -77,6 +80,7 @@ impl fmt::Debug for Opened {
             .debug_struct("Opened")
             .field("issued_at", &self.issued_at)
             .field("min_height", &self.min_height)
+            .field("checkpoint", &self.checkpoint)
             .finish_non_exhaustive()
     }
 }
@@ -103,8 +107,8 @@ pub enum Package {
     Decrypt,
     /// Treść to nie sekrety.
     Content,
-    /// Sekrety to nie sam klucz stanu.
-    NotAStateKey,
+    /// Sekrety to nie klucz stanu i punkt kontrolny.
+    WrongSecrets,
 }
 
 impl Package {
@@ -119,7 +123,7 @@ impl Package {
         Self::RecipientGuard,
         Self::Decrypt,
         Self::Content,
-        Self::NotAStateKey,
+        Self::WrongSecrets,
     ];
 
     /// Nazwa w odpowiedzi `/secrets`.
@@ -134,7 +138,7 @@ impl Package {
             Self::RecipientGuard => "recipient_guard",
             Self::Decrypt => "decrypt",
             Self::Content => "content",
-            Self::NotAStateKey => "not_a_state_key",
+            Self::WrongSecrets => "wrong_secrets",
         }
     }
 }
@@ -237,10 +241,11 @@ impl OfferKey for CellKey {
         match open_in_cell(package, &for_cell, secret) {
             Ok(delivered) => {
                 let key = delivered
-                    .into_state_key()
-                    .map_err(|_| OpenRefusal::Spent(Package::NotAStateKey))?;
+                    .for_guard()
+                    .map_err(|_| OpenRefusal::Spent(Package::WrongSecrets))?;
                 Ok(Opened {
                     key: key.key,
+                    checkpoint: key.checkpoint,
                     issued_at: key.terms.issued_at,
                     min_height: key.terms.min_height,
                 })
@@ -388,6 +393,7 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
     use super::*;
+    use aura_chain_sdk::checkpoint::CHECKPOINT_SECRET;
     use aura_chain_sdk::secrets::STATE_KEY_SECRET;
 
     /// Odmowy pakietu i strażnika to zbiór z kontraktu dostawy w SDK, a największy pakiet ten sam.
@@ -462,9 +468,19 @@ pub(crate) mod tests {
             key.copy_from_slice(&package[32..64]);
             Ok(Opened {
                 key,
+                checkpoint: fresh(),
                 issued_at: u64::from_be_bytes(package[64..72].try_into().unwrap()),
                 min_height: u64::from_be_bytes(package[72..80].try_into().unwrap()),
             })
+        }
+    }
+
+    /// Punkt kontrolny każdego pakietu testów.
+    pub(crate) fn fresh() -> checkpoint::Delivered {
+        checkpoint::Delivered {
+            height: 70,
+            hash: [7; 32],
+            operator_signature: None,
         }
     }
 
@@ -675,6 +691,7 @@ pub(crate) mod tests {
             "{:?}",
             Opened {
                 key: Box::new(Zeroizing::new([0x5e; 32])),
+                checkpoint: fresh(),
                 issued_at: 1,
                 min_height: 2
             }
@@ -781,7 +798,11 @@ pub(crate) mod tests {
         let offers = Offers::new(Arc::new(CellOpener));
         let now = Instant::now();
         let (public, _) = offers.for_quote(1, now).unwrap();
-        let package = sealed(public, &echo(), &[(STATE_KEY_SECRET, &[0x5e; 32])]);
+        let secrets: &[(&str, &[u8])] = &[
+            (STATE_KEY_SECRET, &[0x5e; 32]),
+            (CHECKPOINT_SECRET, &fresh().encode()),
+        ];
+        let package = sealed(public, &echo(), secrets);
         let (opened, opened_with) = offers.open(1, &package, &cell_recipient(), now).unwrap();
         assert_eq!(
             (
@@ -807,7 +828,9 @@ pub(crate) mod tests {
         let offers = Offers::new(Arc::new(CellOpener));
         let now = Instant::now();
         let (public, _) = offers.for_quote(1, now).unwrap();
-        let state_key: &[(&str, &[u8])] = &[(STATE_KEY_SECRET, &[0x5e; 32])];
+        let point = fresh().encode();
+        let state_key: &[(&str, &[u8])] =
+            &[(STATE_KEY_SECRET, &[0x5e; 32]), (CHECKPOINT_SECRET, &point)];
         let other = sealed(public, &Service::parse("mania/other").unwrap(), state_key);
         assert_eq!(
             offers.open(1, &other, &cell_recipient(), now).unwrap_err(),
@@ -846,7 +869,9 @@ pub(crate) mod tests {
         let late = start + OFFER_LIFETIME - OFFER_MARGIN + Duration::from_secs(1);
         let (newer, _) = offers.for_quote(1, late).unwrap();
         assert_ne!(older, newer);
-        let state_key: &[(&str, &[u8])] = &[(STATE_KEY_SECRET, &[0x5e; 32])];
+        let point = fresh().encode();
+        let state_key: &[(&str, &[u8])] =
+            &[(STATE_KEY_SECRET, &[0x5e; 32]), (CHECKPOINT_SECRET, &point)];
         let other = Service::parse("mania/other").unwrap();
         for public in [older, newer] {
             let package = sealed(public, &other, state_key);
@@ -866,21 +891,26 @@ pub(crate) mod tests {
         );
     }
 
-    /// Pakiet, który się otwiera, ale nie niesie samego klucza stanu, zużywa klucz: oferty go
+    /// Pakiet, który się otwiera, ale nie niesie klucza stanu z punktem kontrolnym, zużywa klucz: oferty go
     /// zapominają, a następny raport dostaje nowy.
     #[test]
-    fn a_real_package_without_a_state_key_spends_the_cell_key() {
+    fn a_real_package_with_other_secrets_spends_the_cell_key() {
         let offers = Offers::new(Arc::new(CellOpener));
         let now = Instant::now();
         let (public, _) = offers.for_quote(1, now).unwrap();
-        let package = sealed(public, &echo(), &[("other", &[1; 32])]);
+        // Sam klucz stanu, bez punktu kontrolnego, też nie wystarcza.
+        let package = sealed(public, &echo(), &[(STATE_KEY_SECRET, &[0x5e; 32])]);
         assert_eq!(
             offers
                 .open(1, &package, &cell_recipient(), now)
                 .unwrap_err(),
-            OpenRefusal::Spent(Package::NotAStateKey)
+            OpenRefusal::Spent(Package::WrongSecrets)
         );
-        let state_key = sealed(public, &echo(), &[(STATE_KEY_SECRET, &[0x5e; 32])]);
+        let secrets: &[(&str, &[u8])] = &[
+            (STATE_KEY_SECRET, &[0x5e; 32]),
+            (CHECKPOINT_SECRET, &fresh().encode()),
+        ];
+        let state_key = sealed(public, &echo(), secrets);
         assert_eq!(
             offers
                 .open(1, &state_key, &cell_recipient(), now)

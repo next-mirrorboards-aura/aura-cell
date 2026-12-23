@@ -773,6 +773,7 @@ async fn secrets(
         config_hash,
         sender,
         hpke,
+        checkpoint: opened.checkpoint,
         service,
         lease,
     };

@@ -3,9 +3,9 @@
 //! w połowie, nie zostawia ułamka ramki).
 //!
 //! `serve` otwiera pakiet sekretów sam (FW-183: klucze HPKE i pakiet są poza strażnikiem)
-//! i podaje strażnikowi tylko klucz stanu z warunkami pakietu i odbiorcą, dla którego go otworzył
-//! ([`Deliver`]); strażnik porównuje odbiorcę z własną konfiguracją (M1 przeglądu kodu S4). Strażnik odpowiada
-//! na każdą dostawę ([`Answer`] z tym samym id) i sam, bez pytania, wypycha swój stan i dane,
+//! i podaje strażnikowi tylko klucz stanu i punkt kontrolny z warunkami pakietu i odbiorcą, dla
+//! którego go otworzył ([`Deliver`]); strażnik porównuje odbiorcę z własną konfiguracją (M1 przeglądu
+//! kodu S4). Strażnik odpowiada na każdą dostawę ([`Answer`] z tym samym id) i sam, bez pytania, wypycha swój stan i dane,
 //! z których `serve` składa raport i odbiorcę pakietu ([`Ready`]): nazwa usługi, skrót
 //! konfiguracji, najem, klucz nadawcy i epoka. Powodu stanu łącze nie niesie: zostaje
 //! w dzienniku strażnika (N2).
@@ -18,18 +18,19 @@
 //!
 //! | rodzaj | kierunek | treść |
 //! |---|---|---|
-//! | 1 `Deliver` | `serve` → strażnik | id (16 B) ‖ klucz stanu (32 B) ‖ u64 epoka ‖ u64 czas podpisu ‖ u64 najmniejsza wysokość ‖ skrót (32 B) ‖ nadawca (32 B) ‖ klucz HPKE (32 B) ‖ u8 długość ‖ usługa ‖ u16 długość ‖ najem |
+//! | 1 `Deliver` | `serve` → strażnik | id (16 B) ‖ klucz stanu (32 B) ‖ u64 epoka ‖ u64 czas podpisu ‖ u64 najmniejsza wysokość ‖ skrót (32 B) ‖ nadawca (32 B) ‖ klucz HPKE (32 B) ‖ u8 długość ‖ punkt kontrolny (`aura.cell.v1.Checkpoint`) ‖ u8 długość ‖ usługa ‖ u16 długość ‖ najem |
 //! | 2 `Answer` | strażnik → `serve` | id (16 B) ‖ u8 wynik ‖ dowód trzymania (32 B) albo u8 kod ‖ u16 długość ‖ tekst odmowy |
 //! | 3 `Ready` | strażnik → `serve` | u8 stan ‖ u8 długość ‖ usługa ‖ skrót (32 B) ‖ u16 długość ‖ najem ‖ nadawca (32 B) ‖ u64 epoka |
 
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::cell::report_data::Service;
+use aura_chain_sdk::checkpoint;
 use aura_chain_sdk::secrets::SenderKey;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
 /// Wersja ramek łącza.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 
 /// Najwięcej bajtów jednej ramki: największy [`Ready`] (usługa 65 B, najem z adresami po 255 B)
 /// i największa odpowiedź z odmową mieszczą się z zapasem.
@@ -83,6 +84,8 @@ pub struct Deliver {
     pub sender: SenderKey,
     /// Klucz HPKE komórki, którym `serve` otworzył pakiet.
     pub hpke: [u8; 32],
+    /// Świeży punkt kontrolny aury z pakietu (FW-332).
+    pub checkpoint: checkpoint::Delivered,
     /// Pełna nazwa usługi odbiorcy.
     pub service: Service,
     /// Najem odbiorcy.
@@ -97,6 +100,7 @@ impl std::fmt::Debug for Deliver {
             .field("epoch", &self.epoch)
             .field("issued_at", &self.issued_at)
             .field("min_height", &self.min_height)
+            .field("checkpoint", &self.checkpoint)
             .field("service", &self.service)
             .field("lease", &self.lease)
             .finish_non_exhaustive()
@@ -299,6 +303,9 @@ pub fn encode_to_guard(frame: &ToGuard) -> Zeroizing<Vec<u8>> {
     out.extend_from_slice(&deliver.config_hash);
     out.extend_from_slice(&deliver.sender.to_bytes());
     out.extend_from_slice(&deliver.hpke);
+    let checkpoint = deliver.checkpoint.encode();
+    out.push(u8::try_from(checkpoint.len()).expect("a checkpoint is shorter than 256 bytes"));
+    out.extend_from_slice(&checkpoint);
     put_service(&mut out, &deliver.service);
     put_lease(&mut out, &deliver.lease);
     assert!(out.len() <= MAX_FRAME, "a frame fits in MAX_FRAME");
@@ -380,6 +387,7 @@ pub fn decode_to_guard(bytes: &[u8]) -> Result<ToGuard, LinkError> {
                 config_hash: reader.array()?,
                 sender: reader.sender()?,
                 hpke: reader.array()?,
+                checkpoint: reader.checkpoint()?,
                 service: reader.service()?,
                 lease: reader.lease()?,
             };
@@ -512,6 +520,13 @@ impl<'a> Reader<'a> {
             .map_err(|_| LinkError::Malformed("a sender key the cell does not take"))
     }
 
+    /// Punkt kontrolny: u8 długość ‖ jedyny zapis punktu.
+    fn checkpoint(&mut self) -> Result<checkpoint::Delivered, LinkError> {
+        let length = usize::from(self.u8()?);
+        checkpoint::Delivered::decode(self.take(length)?)
+            .ok_or(LinkError::Malformed("a checkpoint not in its one form"))
+    }
+
     /// Najem: u16 długość ‖ jedyna forma najmu.
     fn lease(&mut self) -> Result<Lease, LinkError> {
         let length = usize::from(self.u16()?);
@@ -549,6 +564,7 @@ mod tests {
             config_hash: [4; 32],
             sender: sender(),
             hpke: [0x4b; 32],
+            checkpoint: crate::secrets::tests::fresh(),
             service: service("mania/echo"),
             lease: Lease::parse(LEASE).unwrap(),
         })
@@ -570,7 +586,7 @@ mod tests {
     #[test]
     fn a_delivery_round_trips_in_its_layout_without_showing_the_key() {
         let bytes = encode_to_guard(&deliver());
-        let mut want = vec![1, 1];
+        let mut want = vec![2, 1];
         want.extend_from_slice(&[1; 16]);
         want.extend_from_slice(&[0x5e; 32]);
         want.extend_from_slice(&7_u64.to_be_bytes());
@@ -579,6 +595,9 @@ mod tests {
         want.extend_from_slice(&[4; 32]);
         want.extend_from_slice(&SENDER);
         want.extend_from_slice(&[0x4b; 32]);
+        // `aura.cell.v1.Checkpoint`: wysokość 70 i skrót, bez podpisu.
+        want.extend_from_slice(&[36, 0x08, 70, 0x12, 32]);
+        want.extend_from_slice(&[7; 32]);
         want.push(10);
         want.extend_from_slice(b"mania/echo");
         want.extend_from_slice(&u16::try_from(LEASE.len()).unwrap().to_be_bytes());
@@ -638,7 +657,8 @@ mod tests {
     }
 
     /// Największa ramka mieści się w [`MAX_FRAME`]: stan z usługą 65 B i najmem z najdłuższymi
-    /// polami (adresy po 255 B, numery po 20 i 10 cyfr) oraz odmowa z najdłuższym tekstem.
+    /// polami (adresy po 255 B, numery po 20 i 10 cyfr), dostawa z podpisanym punktem największej
+    /// wysokości oraz odmowa z najdłuższym tekstem.
     #[test]
     fn the_largest_frames_fit() {
         let longest = service(&format!("{}/{}", "a".repeat(32), "a".repeat(32)));
@@ -651,6 +671,11 @@ mod tests {
         let ToGuard::Deliver(deliver) = deliver();
         let frame = encode_to_guard(&ToGuard::Deliver(Deliver {
             service: longest,
+            checkpoint: checkpoint::Delivered {
+                height: u64::MAX,
+                hash: [7; 32],
+                operator_signature: Some([9; 64]),
+            },
             ..deliver
         }));
         assert!(frame.len() - LEASE.len() + largest_lease <= MAX_FRAME);
@@ -686,8 +711,8 @@ mod tests {
         };
 
         assert_eq!(
-            decode_to_guard(&with(&delivered, 0, 2)),
-            Err(LinkError::Version(2))
+            decode_to_guard(&with(&delivered, 0, 1)),
+            Err(LinkError::Version(1))
         );
         assert_eq!(decode_to_guard(&ready), Err(LinkError::Kind(READY)));
         assert_eq!(decode_to_serve(&delivered), Err(LinkError::Kind(DELIVER)));
@@ -760,6 +785,17 @@ mod tests {
             decode_to_guard(&identity(&delivered, 2 + 16 + 32 + 24 + 32)).unwrap_err(),
             refused_sender
         );
+        // Punkt kontrolny za długi, urwany i z obcym polem.
+        let at = 2 + 16 + 32 + 24 + 32 + 32 + 32;
+        assert_eq!(delivered[at], 36);
+        let refused_checkpoint = LinkError::Malformed("a checkpoint not in its one form");
+        for (place, byte) in [(at, 37), (at, 35), (at, 0), (at + 3, 0x22)] {
+            assert_eq!(
+                decode_to_guard(&with(&delivered, place, byte)).unwrap_err(),
+                refused_checkpoint,
+                "{place} {byte}"
+            );
+        }
         // Najem z zerem wiodącym w dseq.
         let at = ready
             .windows(3)

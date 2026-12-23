@@ -133,6 +133,11 @@ impl OfferKey for FakeKey {
         key.copy_from_slice(&package[32..64]);
         Ok(Opened {
             key,
+            checkpoint: aura_chain_sdk::checkpoint::Delivered {
+                height: 70,
+                hash: [7; 32],
+                operator_signature: None,
+            },
             issued_at: u64::from_be_bytes(package[64..72].try_into().unwrap()),
             min_height: u64::from_be_bytes(package[72..80].try_into().unwrap()),
         })
@@ -1413,6 +1418,17 @@ impl RealGuard {
             hpke_key: key,
         };
         let mut state_key = Secrets::new();
+        let checkpoint = aura_chain_sdk::checkpoint::Delivered {
+            height: 70,
+            hash: [7; 32],
+            operator_signature: None,
+        };
+        state_key
+            .insert(
+                aura_chain_sdk::checkpoint::CHECKPOINT_SECRET,
+                Zeroizing::new(checkpoint.encode()),
+            )
+            .unwrap();
         state_key
             .insert(STATE_KEY_SECRET, Zeroizing::new(STATE_KEY.to_vec()))
             .unwrap();
