@@ -22,6 +22,8 @@ use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use nix::sys::socket::getsockopt;
+use nix::sys::socket::sockopt::PeerCredentials;
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use tokio::sync::{mpsc, oneshot};
 
@@ -106,7 +108,11 @@ pub fn give(socket: &OwnedFd, guard: &OwnedFd, user: u32, link: &GuardLink) -> !
 /// Następne połączenie, tylko od użytkownika `user`.
 fn accept(socket: &OwnedFd, user: u32) -> io::Result<OwnedFd> {
     let end = rustix::io::retry_on_intr(|| rustix::net::accept_with(socket, SocketFlags::CLOEXEC))?;
-    let peer = rustix::net::sockopt::socket_peercred(&end)?.uid.as_raw();
+    // Przez nix, nie rustix: strażnik działa w innym kontenerze, więc jądro daje jego pid jako 0,
+    // a `rustix::net::UCred` trzyma pid jako liczbę niezerową i z dobrej odpowiedzi robi błąd.
+    let peer = getsockopt(&end, PeerCredentials)
+        .map_err(io::Error::from)?
+        .uid();
     if peer != user {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

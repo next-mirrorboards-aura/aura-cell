@@ -52,6 +52,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = "1.8"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Tylko użytkownik po drugiej stronie gniazda (src/handover.rs): rustix nie przyjmuje pid 0, który
+# jądro daje o procesie z innego kontenera.
+nix = { version = "0.31", default-features = false, features = ["socket"] }
 rustix = { version = "1.1", features = ["mount", "net", "stdio"] }
 
 # Klient testów czyta SPKI certyfikatu serwera (rustls-webpki), żeby przypiąć klucz związany raportem.
