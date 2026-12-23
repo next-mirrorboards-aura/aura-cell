@@ -32,8 +32,8 @@ na sprawdzenie na sprzęcie (open.typ w aura-spec).
 | zmienna | znaczenie |
 | --- | --- |
 | `AURA_CELL_LEASE` | najem komórki, `owner/dseq/gseq/oseq/provider` (wymagany, niżej) |
-| `AURA_CELL_MANIFEST_SERVICE` | usługa manifestu poda; dostaje ją tylko strażnik, a bez niej się nie uruchamia |
-| `AURA_CELL_GUARD_MEMORY` | limit pamięci kontenera strażnika w bajtach; dostaje ją tylko strażnik, który liczy z niego swoje granice, a bez niej się nie uruchamia |
+| `AURA_CELL_MANIFEST_SERVICE` | usługa manifestu poda; dostają ją strażnik i `serve`, nigdy program, a bez niej strażnik się nie uruchamia |
+| `AURA_CELL_GUARD_MEMORY` | limit pamięci kontenera strażnika w bajtach; liczy z niego swoje granice strażnik, a bez niej się nie uruchamia |
 | `AURA_CELL_DEV=1` | raport dev bez TEE: `DEV\0` i 64 bajty `report_data` (klasa `aura-dev-runc` localnetu) |
 | `AURA_CELL_MOUNT_CONFIGFS=1` | montaż configfs, gdy go nie ma (tylko z `CAP_SYS_ADMIN` od operatora) |
 
