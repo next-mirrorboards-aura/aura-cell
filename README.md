@@ -312,7 +312,9 @@ zawsze w `/tmp/tree`, a `vendor/` w `/vendor`. Heavy sprawdza to w każdym przeb
 (`e2e-cell-image`). Nasza budowa bierze źródła z migawki workspace'u i `vendor/` z rejestru.
 Druga to osoba z zewnątrz: w pustym katalogu ma tylko klony komórki i czterech źródeł (bez
 korzenia i mirror.lock), klonuje je `clone.sh`, pobiera `vendor/` z sieci i buduje jako inny
-użytkownik. Obie muszą dać ten sam digest i cały układ OCI. Heavy daje tej osobie klony z migawki (paczki git),
+użytkownik. Obie muszą dać ten sam digest i cały układ OCI. Na końcu `image/apart.sh` uruchamia
+zbudowany obraz jak w podzie: `aura-cell` i `aura-cell guard` w dwóch kontenerach z osobnymi
+przestrzeniami procesów, gdzie strażnik musi dostać swój port, a inny użytkownik nie. Heavy daje tej osobie klony z migawki (paczki git),
 bo commity źródeł trafiają na GitHub dopiero po zielonym przebiegu; po pushu każdy powtórzy próbę
 z klonami z GitHuba, bez żadnych poświadczeń git.
 
