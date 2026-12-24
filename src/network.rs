@@ -157,6 +157,14 @@ mod tests {
         (targets.try_into().unwrap(), listening)
     }
 
+    /// Następna próba połączenia z `listener`; bez niej test kończy się błędem, a nie czeka.
+    async fn asked(listener: &TcpListener) {
+        tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("another round")
+            .unwrap();
+    }
+
     fn follow(network: &Network, targets: Targets) -> JoinHandle<()> {
         let network = network.clone();
         tokio::spawn(async move { network.follow(targets).await })
@@ -191,7 +199,7 @@ mod tests {
             let following = follow(&network, targets);
             // Więcej rund, niż trzeba cichych; stan jest pewny od drugiej.
             for round in 0..=REFUSALS + 1 {
-                listener.accept().await.unwrap();
+                asked(&listener).await;
                 if round > 0 {
                     assert_eq!(network.closed(), Err(NotClosed::Reaches(place)));
                 }
@@ -203,21 +211,25 @@ mod tests {
         }
     }
 
-    /// Jedna cicha runda między odpowiedziami nie zamyka sieci.
+    /// Jedna cicha runda między odpowiedziami nie zamyka sieci i nie liczy się do następnych.
     #[tokio::test]
     async fn one_quiet_round_between_two_answers_does_not_close_the_network() {
         let (targets, listening) = cluster(&[Place::ClusterApi]).await;
         let network = Network::default();
         let following = follow(&network, targets);
-        listening[0].accept().await.unwrap();
+        asked(&listening[0]).await;
         let address = listening[0].local_addr().unwrap();
         drop(listening);
         // Następna runda jest cicha; port wraca przed kolejną.
         tokio::time::sleep(PAUSE + PAUSE / 2).await;
         let listener = TcpListener::bind(address).await.unwrap();
-        listener.accept().await.unwrap();
+        asked(&listener).await;
+        let since = Instant::now();
         assert!(network.closed().is_err());
-        assert!(!following.is_finished());
-        following.abort();
+        // Rundy liczą się od nowa: jeszcze dwie ciche, a nie jedna.
+        drop(listener);
+        following.await.unwrap();
+        assert!(since.elapsed() > PAUSE * 3 / 2, "{:?}", since.elapsed());
+        assert_eq!(network.closed(), Ok(()));
     }
 }
