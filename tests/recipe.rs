@@ -1,6 +1,7 @@
 //! Skrypty przepisu obrazu, które nie potrzebują Dockera (image/clone.sh, image/check.sh,
-//! image/tree.sh), na prawdziwych repozytoriach git w katalogach tymczasowych: klon w commicie
-//! z image/sources, odmowa innego commitu, sprawdzenie checkoutów i drzewo budowy z samych źródeł.
+//! image/tree.sh, image/layer.sh), na prawdziwych repozytoriach git w katalogach tymczasowych: klon
+//! w commicie z image/sources, odmowa innego commitu, sprawdzenie checkoutów, drzewo budowy z samych
+//! źródeł i wpisy warstwy obrazu.
 //! Obie budowy obrazu przepisem sprawdza krok e2e-cell-image heavy.
 
 use std::fs;
@@ -257,4 +258,75 @@ fn the_tree_stops_on_a_file_it_cannot_read() {
     );
     fs::set_permissions(&hidden, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(!built.status.success(), "{}", stderr(&built));
+}
+
+/// Wpis warstwy: nazwa, rodzaj i prawa.
+#[cfg(target_os = "linux")]
+type Entry = (String, u8, u64);
+
+/// Wpisy taru GNU `tar` i treść ostatniego. Czas i właściciel każdego muszą być zerem, a nazwa
+/// właściciela pusta.
+#[cfg(target_os = "linux")]
+fn entries(tar: &[u8]) -> (Vec<Entry>, Vec<u8>) {
+    const BLOCK: usize = 512;
+    let text = |bytes: &[u8]| {
+        let end = bytes.iter().position(|byte| *byte == 0);
+        String::from_utf8(bytes[..end.unwrap_or(bytes.len())].to_vec()).unwrap()
+    };
+    let number = |bytes: &[u8]| u64::from_str_radix(text(bytes).trim(), 8).unwrap();
+
+    let (mut entries, mut last, mut at) = (Vec::new(), Vec::new(), 0);
+    while tar[at..at + BLOCK].iter().any(|byte| *byte != 0) {
+        let header = &tar[at..at + BLOCK];
+        let name = text(&header[..100]);
+        assert_eq!(&header[257..265], b"ustar  \0", "{name}");
+        for (what, field) in [("uid", 108..116), ("gid", 116..124), ("mtime", 136..148)] {
+            assert_eq!(number(&header[field]), 0, "{name}: {what}");
+        }
+        assert!(header[265..329].iter().all(|byte| *byte == 0), "{name}");
+        let size = usize::try_from(number(&header[124..136])).unwrap();
+        last = tar[at + BLOCK..at + BLOCK + size].to_vec();
+        entries.push((name, header[156], number(&header[100..108])));
+        at += BLOCK + size.next_multiple_of(BLOCK);
+    }
+    // Koniec taru: same zera do pełnego rekordu.
+    assert!(tar[at..].iter().all(|byte| *byte == 0));
+    assert_eq!(tar.len(), (at + 2 * BLOCK).next_multiple_of(20 * BLOCK));
+
+    (entries, last)
+}
+
+/// Każdy, nie tylko root, składa tę samą warstwę, a binarki w niej nie można odczytać. Dwie długości
+/// binarki, bo druga kończy się na granicy rekordu taru.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_layer_has_a_binary_that_runs_but_is_not_read_and_needs_no_root_to_build() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let recipe = Path::new(env!("CARGO_MANIFEST_DIR")).join("image/layer.sh");
+    for size in [1000, 20 * 512 - 6 * 512] {
+        let dir = tempfile::tempdir().unwrap();
+        let (binary, layer) = (dir.path().join("built"), dir.path().join("layer.tar"));
+        let content = vec![7; size];
+        fs::write(&binary, &content).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o775)).unwrap();
+        let output = Command::new("sh")
+            .arg(&recipe)
+            .args([&binary, &layer])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+
+        let (entries, last) = entries(&fs::read(&layer).unwrap());
+        assert_eq!(
+            entries,
+            [
+                ("usr/".to_owned(), b'5', 0o755),
+                ("usr/local/".to_owned(), b'5', 0o755),
+                ("usr/local/bin/".to_owned(), b'5', 0o755),
+                ("usr/local/bin/aura-cell".to_owned(), b'0', 0o111),
+            ]
+        );
+        assert!(last == content, "the binary of {size} bytes changed");
+    }
 }

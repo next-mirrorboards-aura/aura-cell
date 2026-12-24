@@ -336,7 +336,8 @@ Całość idzie w obrazie budowania przypiętym digestem w `image/builder`. Budo
 none`, a repozytorium, `sources/` i `vendor/` są w kontenerze tylko do odczytu. Wynik wraca jako
 tar na standardowe wyjście, więc wszystko poza `docker` dzieje się w przypiętym obrazie
 (`image/inside.sh`). Binarka jest statyczna (static-pie, glibc), więc obraz to jedna warstwa
-`usr/local/bin/aura-cell` bez bazy i bez kompresji, z `ENTRYPOINT` na binarkę. Od bajtów obrazu
+`usr/local/bin/aura-cell` bez bazy i bez kompresji (`image/layer.sh`), z `ENTRYPOINT` na binarkę.
+Binarkę w obrazie można uruchomić, ale nie odczytać (0111). Od bajtów obrazu
 nie zależy nic poza commitami komórki i jej źródeł oraz architekturą: ścieżki (`/tmp/tree`,
 `/vendor`, `/tmp`), czasy (0), właściciel (0:0), prawa, kolejność wpisów i JSON są stałe. Nie
 zależy od nich też użytkownik kontenera (`AURA_CELL_BUILD_USER`) ani to, czy `vendor/` przyszedł
@@ -396,4 +397,4 @@ i atrapie klucza oferty, droga klucza stanu przez prawdziwy pakiet, `serve` i st
 wektorów znanych FW-279 z SDK aury. `tests/recipe.rs` sprawdza skrypty przepisu bez
 Dockera na prawdziwych repozytoriach git (klon w commicie z `image/sources`, odmowa innego
 i niepełnego commitu, `check.sh` na checkoutach i migawce, drzewo budowy z samych źródeł i jego
-odmowy). Obie budowy obrazu przepisem sprawdza krok `e2e-cell-image` heavy.
+odmowy, a na Linuksie wpisy warstwy złożonej przez zwykłego użytkownika). Obie budowy obrazu przepisem sprawdza krok `e2e-cell-image` heavy.

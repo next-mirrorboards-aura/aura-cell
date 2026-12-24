@@ -2,9 +2,10 @@
 # Wnętrze image/build.sh, w przypiętym obrazie budowania bez sieci: składa drzewo budowy
 # (image/tree.sh: komórka z /cell, źródła z workspace'u z /sources), buduje w nim statyczną
 # binarkę aura-cell na architekturę AURA_CELL_ARCH ze źródeł zależności w /vendor i składa z niej
-# obraz OCI, który wypisuje jako tar na standardowe wyjście (dziennik budowy idzie na standardowe
-# wyjście błędów). Wszystko, od czego zależą bajty obrazu, jest tu stałe: ścieżki (/tmp/tree,
-# /vendor, /tmp), czasy (0), właściciel (0:0), prawa, kolejność wpisów i JSON.
+# warstwę (image/layer.sh) i obraz OCI, który wypisuje jako tar na standardowe wyjście (dziennik
+# budowy idzie na standardowe wyjście błędów). Wszystko, od czego zależą bajty obrazu, jest tu
+# i w image/layer.sh stałe: ścieżki (/tmp/tree, /vendor, /tmp), czasy (0), właściciel (0:0), prawa,
+# kolejność wpisów i JSON.
 set -eu
 umask 022
 
@@ -27,19 +28,11 @@ cargo build --release --locked --offline --target "$target" \
 	--config 'source.crates-io.replace-with="vendored"' \
 	--config 'source.vendored.directory="/vendor"' >&2
 
-# Warstwa: katalogi do binarki i binarka, tar GNU bez kompresji z ustalonymi wpisami.
-rootfs=/tmp/rootfs
-mkdir -p "$rootfs/usr/local/bin"
-cp "/tmp/target/$target/release/aura-cell" "$rootfs/usr/local/bin/aura-cell"
-chmod 0755 "$rootfs/usr" "$rootfs/usr/local" "$rootfs/usr/local/bin"
-# Bez prawa odczytu jądro nie robi zrzutów pamięci procesu od pierwszej instrukcji i nie pozwala go
-# podejrzeć innym procesom tego użytkownika, zanim aura-cell sama o to zadba.
-chmod 0111 "$rootfs/usr/local/bin/aura-cell"
+sh /cell/image/layer.sh "/tmp/target/$target/release/aura-cell" /tmp/layer.tar
 
 oci=/tmp/oci
 blobs=$oci/blobs/sha256
 mkdir -p "$blobs"
-tar -C "$rootfs" --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf /tmp/layer.tar usr
 
 # blob zapisuje plik jako blob układu i ustawia digest i size. Skrót idzie przez plik, nie przez
 # potok, żeby błąd sha256sum zatrzymał budowę, a nie dał pusty digest.
