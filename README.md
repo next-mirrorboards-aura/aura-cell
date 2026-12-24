@@ -224,8 +224,8 @@ port zna tylko nadzorca.
 
 ## Przekazanie portu i łącze
 
-Kontenery mają wspólny wolumen w pamięci z jednym gniazdem `/run/aura-cell/cell.sock`
-(`SOCK_SEQPACKET`). Zakłada je `serve`; strażnik montuje wolumen tylko do odczytu, a najemca wcale.
+Kontenery mają wspólny wolumen w pamięci z gniazdem `/run/aura-cell/cell.sock` (`SOCK_SEQPACKET`; obok
+leży tylko `keys.sock` łącznika). Zakłada je `serve`; strażnik montuje wolumen tylko do odczytu, a najemca wcale.
 Strażnik się łączy, `serve` sprawdza jego użytkownika (`SO_PEERCRED`, tylko 64792) i podaje mu
 gniazdo portu 791 wiadomością `Guard`. Dalej to samo połączenie jest łączem (`link`):
 - strażnik podaje na nim swój stan i adresata (najem, usługa, skrót konfiguracji, nadawca, epoka)
@@ -250,7 +250,9 @@ cokolwiek poda strażnikowi, i trzyma w pamięci tylko te z ostatniej dostawy, n
 te same. Klucze znikają po terminie, przy nowszej dostawie i gdy wiązanie usługi wskazuje inny najem.
 
 Program woła łącznik na `/run/aura-connector/connector.sock` (tylko użytkownik 64793). Pad łącznika nie
-przerywa wywołań usługi i nie zmienia gotowości komórki. Jego stan jest w `/info`: `awaiting`, `held` albo `expired`.
+przerywa wywołań usługi i nie zmienia gotowości komórki. Jego stan jest
+w `/info` w polu `connector` (bez łącznika `null`): `state` (`awaiting`, `held` albo `expired`), `issued_at`, czas
+podpisu części, którą ma sam łącznik, i `expires_at`, koniec terminu części, którą ma `serve`.
 
 ## Sonda
 
@@ -341,7 +343,7 @@ zależy od nich też użytkownik kontenera (`AURA_CELL_BUILD_USER`) ani to, czy 
 z sieci, czy z rejestru. Ścieżki na tym komputerze też nie mają znaczenia: drzewo budowy jest
 zawsze w `/tmp/tree`, a `vendor/` w `/vendor`. Heavy sprawdza to w każdym przebiegu z e2e
 (`e2e-cell-image`). Nasza budowa bierze źródła z migawki workspace'u i `vendor/` z rejestru.
-Druga to osoba z zewnątrz: w pustym katalogu ma tylko klony komórki i czterech źródeł (bez
+Druga to osoba z zewnątrz: w pustym katalogu ma tylko klony komórki i pięciu źródeł (bez
 korzenia i mirror.lock), klonuje je `clone.sh`, pobiera `vendor/` z sieci i buduje jako inny
 użytkownik. Obie muszą dać ten sam digest i cały układ OCI. Na końcu `image/apart.sh` uruchamia
 zbudowany obraz jak w podzie: `aura-cell` i `aura-cell guard` w dwóch kontenerach z osobnymi

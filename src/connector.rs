@@ -98,10 +98,12 @@ impl Connector {
     /// Podaje klucze użytkownikowi `user` na `listener`, pilnuje terminu i wiązania z łącza `link`; działa do
     /// końca `serve`.
     pub async fn run(&self, listener: UnixListener, user: u32, link: &GuardLink) -> Infallible {
+        // Wiązanie przed podaniem: część, która przyszła, gdy usługa nie jest związana, nie wychodzi.
         tokio::select! {
-            never = self.feed.serve(&listener, user) => never,
-            never = self.held.expire() => never,
+            biased;
             never = self.watch(link) => never,
+            never = self.held.expire() => never,
+            never = self.feed.serve(&listener, user) => never,
         }
     }
 
