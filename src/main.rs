@@ -99,7 +99,7 @@ mod cell {
             .build()
     }
 
-    /// Bez zrzutów pamięci i bez `ptrace` innych procesów tego użytkownika (M1 przeglądu planu S4).
+    /// Bez zrzutów pamięci i bez `ptrace` innych procesów tego użytkownika.
     fn hide() -> Outcome {
         Ok(rustix::process::set_dumpable_behavior(
             DumpableBehavior::NotDumpable,
@@ -110,7 +110,7 @@ mod cell {
     /// [`hide`].
     ///
     /// Kolejność ma znaczenie: procesowi, którego nie wolno zrzucić, pliki `/proc/self` należą do
-    /// roota, więc dziecko bez roota nie zapisałoby już `oom_score_adj` (L-3 przeglądu kodu S4).
+    /// roota, więc dziecko bez roota nie zapisałoby już `oom_score_adj`.
     /// Takie jest od razu dziecko z obrazu, którego binarki nikt poza rootem nie czyta: wtedy
     /// o kolejności przy braku pamięci decyduje jądro.
     fn harden() -> Outcome {
@@ -206,8 +206,7 @@ mod cell {
     }
 
     /// Gniazdo sterujące od nadzorcy (stdin). Przechodzi na deskryptor z `CLOEXEC`, a na stdin
-    /// idzie `/dev/null`: podproces dziecka nie dziedziczy gniazda, którym przychodzą porty (L-2
-    /// przeglądu kodu S4).
+    /// idzie `/dev/null`: podproces dziecka nie dziedziczy gniazda, którym przychodzą porty.
     fn control_socket() -> io::Result<OwnedFd> {
         let control = std::io::stdin().as_fd().try_clone_to_owned()?;
         let null = std::fs::File::open("/dev/null")?;

@@ -16,7 +16,7 @@
 //! - `AURA_CELL_PORT`: port komórki, domyślnie [`crate::PORT`]; czyta go tylko build bez
 //!   optymalizacji (`debug_assertions`), czyli testy, które uruchamiają nadzorcę obok siebie.
 //!   Mierzony obraz (`image/`, `--release`) zawsze słucha na [`crate::PORT`]: operator ani provider
-//!   nie przesunie portu, który potem zająłby najemca (M3 przeglądu planu K17 S5). `0` to port od
+//!   nie przesunie portu, który potem zająłby najemca. `0` to port od
 //!   systemu: nadzorca zgłasza związany port w wierszu `holding the ports` i podaje go dzieciom;
 //! - `AURA_CELL_GUARD_PORT`: port strażnika, domyślnie [`crate::GUARD_PORT`]; tak samo tylko
 //!   w buildzie testów, `0` to port od systemu;

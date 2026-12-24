@@ -10,7 +10,7 @@
 //! [`LinkFailure::NoGuard`] (ramka nie wyszła: nie ma łącza albo strażnik nie odbiera) albo
 //! [`LinkFailure::Unknown`] (ramka wyszła, a odpowiedź nie przyszła w [`ANSWER_TIMEOUT`] albo
 //! łącze się skończyło). Przy nieznanym wyniku nadawca sprawdza stan komórki i dowód trzymania
-//! klucza (M2 i M5 przeglądu planu S4).
+//! klucza.
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;

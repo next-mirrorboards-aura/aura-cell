@@ -1570,7 +1570,7 @@ impl RealGuard {
     }
 }
 
-/// M9 przeglądu planu S4: droga klucza stanu przez prawdziwe części. Nadawca pieczętuje pakiet
+/// Droga klucza stanu przez prawdziwe części. Nadawca pieczętuje pakiet
 /// SDK dla raportu komórki, `serve` otwiera go kluczem HPKE oferty i podaje łączem strażnikowi
 /// aury, który bierze klucz i odpowiada dowodem trzymania klucza; jego stan wraca do `/info`.
 /// Powtórka pakietu nie przechodzi, a pakiet dla nowej oferty strażnik z kluczem odrzuca.
@@ -2082,10 +2082,10 @@ mod connected {
 
     /// Sekret łącznika komórki z najmem `lease` w dostawie z chwili `issued_at`.
     pub(super) fn secret(lease: &str, issued_at: u64) -> Vec<u8> {
-        secret_until(lease, issued_at, issued_at + KEYS_FOR)
+        secret_until(lease, issued_at + KEYS_FOR)
     }
 
-    fn secret_until(lease: &str, issued_at: u64, expires_at: u64) -> Vec<u8> {
+    fn secret_until(lease: &str, expires_at: u64) -> Vec<u8> {
         let key = k256::ecdsa::SigningKey::from_slice(&SERVICE_KEY).unwrap();
         let content = DelegationContent {
             chain_id: "mirrorboards-test".to_owned(),
@@ -2380,7 +2380,7 @@ mod connected {
         let _guard = cell.guard(&[GuardStage::AwaitingSecrets], accepted).await;
         let (held, _task) = cell.connector();
         let start = now();
-        let short = secret_until(&lease().to_string(), start, start + 3);
+        let short = secret_until(&lease().to_string(), start + 3);
         assert_eq!(cell.deliver(start, &short).await.status, 200);
         cell.becomes(json!({ "state": "held", "issued_at": start, "expires_at": start + 3 }))
             .await;
@@ -3228,7 +3228,7 @@ mod supervised {
                 }
             }
             if rustix::process::geteuid().is_root() {
-                // L-2 przeglądu kodu S4: gniazdo sterujące nie zostaje na stdin dziecka.
+                // Gniazdo sterujące nie zostaje na stdin dziecka.
                 let stdin = std::fs::read_link(format!("/proc/{child}/fd/0")).unwrap();
                 assert_eq!(stdin, Path::new("/dev/null"), "{child}");
             }

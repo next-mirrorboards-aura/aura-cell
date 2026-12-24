@@ -6,7 +6,7 @@
 //! zapieczętowany dla klucza z czasu poprzedniego procesu strażnika nie otworzy się więc u nowego
 //! (FW-309, AF-Q282: klucz odbioru sekretów żyje tyle co jeden proces strażnika). Klucz żyje też
 //! najwyżej [`OFFER_LIFETIME`] i otwiera najwyżej jeden pakiet: po każdym udanym otwarciu, także
-//! gdy strażnik potem odmówi, `serve` go zapomina (M9 przeglądu planu S4). Raport dostaje nowy
+//! gdy strażnik potem odmówi, `serve` go zapomina. Raport dostaje nowy
 //! klucz, gdy bieżącemu zostało mniej niż [`OFFER_MARGIN`]; poprzedni otwiera jeszcze do swojego
 //! końca, więc nadawca, który go właśnie dostał, zdąży.
 //!
@@ -299,7 +299,7 @@ struct Offer {
     key: Arc<dyn OfferKey>,
 }
 
-/// Bez klucza: tylko generacja, wiek i klucz publiczny (L-4 przeglądu kodu S4).
+/// Bez klucza: tylko generacja, wiek i klucz publiczny.
 impl fmt::Debug for Offer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -318,8 +318,8 @@ impl Offer {
 }
 
 /// Klucze ofert bieżącej generacji: najwyżej bieżący i poprzedni. Klucze starszych generacji
-/// znikają przy każdym użyciu; pytanie z generacją starszą niż klucze nie rusza kluczy (L-5
-/// przeglądu kodu S4: spóźnione żądanie nie kasuje klucza nowej generacji).
+/// znikają przy każdym użyciu; pytanie z generacją starszą niż klucze nie rusza kluczy
+/// (spóźnione żądanie nie kasuje klucza nowej generacji).
 #[derive(Debug)]
 pub struct Offers {
     opener: Arc<dyn Opener>,
@@ -367,7 +367,7 @@ impl Offers {
     /// Otwiera `package` dla `recipient` żywym kluczem generacji `generation`; klucz, który
     /// otworzył, ginie. Daje klucz stanu i klucz publiczny oferty. Gdy żaden nie otworzy, odmowa to
     /// ta klucza, dla którego jest pakiet: `RecipientKey` mówi tylko, że pakiet nie jest dla danego
-    /// klucza, więc nie zakrywa odmowy innego klucza (M2 przeglądu kodu S7.3: trwałe
+    /// klucza, więc nie zakrywa odmowy innego klucza (trwałe
     /// `recipient_guard` nie staje się przejściowym `recipient_key` przy dwóch żywych ofertach).
     pub fn open(
         &self,
@@ -627,7 +627,7 @@ pub(crate) mod tests {
         ));
     }
 
-    /// L-5 przeglądu kodu S4: spóźnione żądanie starszej generacji nie kasuje klucza nowej ani nie
+    /// Spóźnione żądanie starszej generacji nie kasuje klucza nowej ani nie
     /// dostaje klucza dla starej, a `follow` zapomina tylko inne generacje.
     #[test]
     fn a_late_request_of_an_older_generation_leaves_the_newer_key() {
@@ -647,7 +647,7 @@ pub(crate) mod tests {
         assert!(offers.open(2, &sealed, &recipient(), now).is_ok());
     }
 
-    /// L-4 przeglądu kodu S4: `Debug` ofert nie woła `Debug` klucza. Klucz prywatny atrapy ma
+    /// `Debug` ofert nie woła `Debug` klucza. Klucz prywatny atrapy ma
     /// 32 różne bajty, więc żaden jego zapis (to, co wypisałby `Debug` klucza, lista bajtów, hex,
     /// base64) nie trafi się przypadkiem w innych polach, np. w liczbach chwili `made`.
     #[test]

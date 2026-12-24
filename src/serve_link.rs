@@ -7,7 +7,7 @@
 //! dostawą życia strażnika ([`Delivery`]), a jej wynik wraca tym samym łączem jako [`Answer`]
 //! z id dostawy. Dostawy idą po jednej: następną ramkę wątek czyta dopiero po wyniku.
 //!
-//! Powód stanu zostaje w dzienniku strażnika; łącze niesie sam stan (N2 przeglądu planu S4).
+//! Powód stanu zostaje w dzienniku strażnika; łącze niesie sam stan.
 
 use std::io;
 use std::os::fd::OwnedFd;

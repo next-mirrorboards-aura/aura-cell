@@ -15,7 +15,7 @@
 //!   409 `key_held` i 422 pozostałe odmowy niosą tekst `<kod>: <szczegół>`.
 //! - `GET /info` daje `{"tee_platform", "protocol_version", "tls_public_key", "guard", "connector"}`;
 //!   `guard` to `null` bez łącza ze strażnikiem albo `{"generation", "stage"}` (stan `null`, zanim
-//!   strażnik go podał), bez powodu stanu (N2 przeglądu planu S4); `connector` to `null` w komórce bez
+//!   strażnik go podał), bez powodu stanu; `connector` to `null` w komórce bez
 //!   łącznika albo jego stan ([`crate::connector::Info`]).
 //!
 //! Sondom `httpGet` kubeleta `serve` odpowiada osobno, na porcie sondy, zwykłym HTTP/1.1 bez TLS
@@ -26,8 +26,8 @@
 //!   dopiero po niej;
 //! - `GET /guarded` ([`GUARDED_PATH`]), sonda startu kontenera strażnika: 200 `ok`, gdy `serve` ma
 //!   łącze ze strażnikiem ([`crate::handover`]), inaczej 503 [`NOT_GUARDED`];
-//! - `GET /ready` ([`READY_PATH`]): 200 `ok`, gdy strażnik tego najmu ma klucz stanu (H1 przeglądu
-//!   planu S4), inaczej 503 `the cell is not ready: <powód>` z listy ([`NotReady`]);
+//! - `GET /ready` ([`READY_PATH`]): 200 `ok`, gdy strażnik tego najmu ma klucz stanu, inaczej 503
+//!   `the cell is not ready: <powód>` z listy ([`NotReady`]);
 //! - inne ścieżki 404, inne metody 405, nigdy 3xx (kubelet bierze 3xx za sukces).
 //!
 //! Rozmowy sondy nie zajmują miejsc [`MAX_CONNECTIONS`]: mają własny limit [`MAX_PROBES`],

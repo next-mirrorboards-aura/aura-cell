@@ -70,7 +70,7 @@ impl Inbox {
 
     /// Generacja łącza i stan strażnika, gdy strażnik jest, podał stan i jest strażnikiem tej
     /// komórki: jego najem, usługa, epoka, skrót konfiguracji i nadawca są dokładnie takie jak
-    /// w środowisku `serve` (M8 przeglądu planu S4). Strażnik biegnie w osobnym kontenerze, więc
+    /// w środowisku `serve`. Strażnik biegnie w osobnym kontenerze, więc
     /// samo łącze nie mówi, że oba kontenery dostały tę samą konfigurację.
     pub fn ready(&self) -> Result<(u64, Ready), Unavailable> {
         let state = self.link.state();
@@ -83,7 +83,7 @@ impl Inbox {
         Ok((linked.generation, ready.clone()))
     }
 
-    /// Czy strażnik tej komórki ma klucz stanu (H1 przeglądu planu S4) i wiązanie usługi wskazuje
+    /// Czy strażnik tej komórki ma klucz stanu i wiązanie usługi wskazuje
     /// jego (FW-316): każdy stan po [`GuardStage::AwaitingSecrets`] poza [`GuardStage::Unbound`];
     /// inaczej powód.
     pub fn readiness(&self) -> Result<(), NotReady> {

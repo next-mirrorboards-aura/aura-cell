@@ -55,9 +55,8 @@ pub mod token;
 /// i sprawdza.
 pub const PORT: u16 = 8790;
 
-/// Port strażnika w podzie, poniżej 1024 (M7 przeglądu planu S4; port komórki przechodzi poniżej
-/// 1024 razem z operatorem, K17 S5). Numer chroni dopiero z `ip_unprivileged_port_start = 1024`
-/// w podzie (K17 S5.6); do tego czasu pod może pozwalać procesom bez roota wiązać porty poniżej
+/// Port strażnika w podzie, poniżej 1024. Numer chroni dopiero z `ip_unprivileged_port_start = 1024`
+/// w podzie; do tego czasu pod może pozwalać procesom bez roota wiązać porty poniżej
 /// 1024 (`0` na localnecie), a port chroni to, że nadzorca wiąże go pierwszy i trzyma przez
 /// restarty dzieci.
 pub const GUARD_PORT: u16 = 791;
