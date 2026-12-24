@@ -2460,31 +2460,43 @@ mod supervised {
 
     impl Container {
         fn start(arguments: &[&str], environment: &[(String, String)]) -> Container {
-            let mut process = std::process::Command::new(env!("CARGO_BIN_EXE_aura-cell"))
-                .args(arguments)
-                .env_clear()
-                .envs(environment.iter().map(|(name, value)| (name, value)))
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            let log = Arc::new(Mutex::new(String::new()));
-            let stderr = process.stderr.take().unwrap();
-            let written = Arc::clone(&log);
-            let reader = std::thread::spawn(move || {
+            let mut container =
+                Container::logging_to(std::process::Stdio::piped(), arguments, environment);
+            let stderr = container.process.stderr.take().unwrap();
+            let written = Arc::clone(&container.log);
+            container.reader = Some(std::thread::spawn(move || {
                 use std::io::BufRead;
                 for line in io::BufReader::new(stderr).lines().map_while(Result::ok) {
                     let mut log = written.lock().unwrap();
                     log.push_str(&line);
                     log.push('\n');
                 }
-            });
+            }));
+
+            container
+        }
+
+        /// Kontener, którego dziennik idzie do `stderr`; test go nie czyta, więc [`Container::log`]
+        /// jest pusty.
+        fn logging_to(
+            stderr: std::process::Stdio,
+            arguments: &[&str],
+            environment: &[(String, String)],
+        ) -> Container {
+            let process = std::process::Command::new(env!("CARGO_BIN_EXE_aura-cell"))
+                .args(arguments)
+                .env_clear()
+                .envs(environment.iter().map(|(name, value)| (name, value)))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(stderr)
+                .spawn()
+                .unwrap();
 
             Container {
                 process,
-                log,
-                reader: Some(reader),
+                log: Arc::default(),
+                reader: None,
             }
         }
 
@@ -2543,7 +2555,9 @@ mod supervised {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             };
-            self.reader.take().unwrap().join().unwrap();
+            if let Some(reader) = self.reader.take() {
+                reader.join().unwrap();
+            }
             (status, self.log())
         }
     }
@@ -3175,6 +3189,67 @@ mod supervised {
                 "{what}: serve started"
             );
         }
+    }
+
+    /// Wolny port i gniazdo, które go trzyma. Gniazdo nie słucha i ma `SO_REUSEADDR`, więc nadzorca
+    /// zwiąże ten sam port, a system nie da go nikomu, kto prosi o dowolny.
+    fn reserved() -> (socket2::Socket, u16) {
+        use socket2::{Domain, Socket, Type};
+        let socket = Socket::new(Domain::IPV6, Type::STREAM, None).unwrap();
+        socket.set_only_v6(false).unwrap();
+        socket.set_reuse_address(true).unwrap();
+        let any = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
+        socket.bind(&any.into()).unwrap();
+        let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+        (socket, port)
+    }
+
+    /// Komórka z dziennikiem w `stderr` odpowiada na wywołanie i kończy się po SIGTERM kodem 0.
+    /// Portów nie da się wtedy wyczytać z dziennika, więc wybiera je test.
+    async fn serves_and_ends(stderr: std::process::Stdio) {
+        let ((_cell, port), (_probe, probe)) = (reserved(), reserved());
+        let pod = Pod::new(&[
+            ("AURA_CELL_DEV", "1"),
+            ("AURA_CELL_PORT", &port.to_string()),
+            ("AURA_CELL_PROBE_PORT", &probe.to_string()),
+        ]);
+        let mut cell = Container::logging_to(stderr, &[], &pod.environment);
+        let until = tokio::time::Instant::now() + HUNG;
+        while TcpStream::connect(local(probe)).await.is_err() {
+            if let Some(status) = cell.process.try_wait().unwrap() {
+                panic!("the supervisor ended before the cell answered: {status}");
+            }
+            assert!(
+                tokio::time::Instant::now() < until,
+                "no one holds the port of the probe"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        passes(&cell, probe, STARTED_PATH).await;
+        let answer = call(local(port), "GET", "/info", b"").await;
+        assert_eq!(answer.status, 200);
+
+        signal(cell.supervisor(), Signal::TERM);
+        let (status, _) = cell.ended(HUNG);
+        assert_eq!(status.code(), Some(0), "{status}");
+    }
+
+    /// Każdy zapis na `/dev/full` kończy się błędem braku miejsca.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cell_whose_log_is_full_serves_and_ends() {
+        let full = std::fs::File::options()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        serves_and_ends(full.into()).await;
+    }
+
+    /// Zapis do potoku, którego nikt już nie czyta, kończy się błędem.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cell_whose_log_has_no_reader_serves_and_ends() {
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        serves_and_ends(writer.into()).await;
     }
 
     /// Port sondy odpowiada dopiero `serve`, które zbudowało swój serwer TLS: port trzymany przez
