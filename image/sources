@@ -2,7 +2,7 @@
 # każde w pełnym commicie. Pisze je `heavy cell-sources --write`, a heavy sprawdza je z mirror.lock;
 # image/clone.sh klonuje według nich. Nie edytować ręcznie.
 cell core/aura/aura-chain/aura-cell
-source core-libraries/korea/korea https://github.com/next-mirrorboards-korea/korea.git b87f65b3e3dfe1c38a7f61113804023b9d0b6144
-source core/aura/aura-chain/aura-chain-sdk https://github.com/next-mirrorboards-aura/aura-chain-sdk.git d7f41b79e9568f1831a1f77a3e7cf05aaffa32f4
-source core/aura/aura-chain/aura-guard https://github.com/next-mirrorboards-aura/aura-guard.git 038f0444c322c74b352938aa5b019affedcb683e
-source core/mirrorboards/mirrorboards-chain/mirrorboards-chain-sdk https://github.com/next-mirrorboards-mirrorboards/mirrorboards-chain-sdk.git 244917e01645e03d14507c9ef4ce78e6848f2b03
+source core-libraries/korea/korea https://github.com/next-mirrorboards-korea/korea.git 177bf265ee58e3f6f721c57f57c302db488c7fce
+source core/aura/aura-chain/aura-chain-sdk https://github.com/next-mirrorboards-aura/aura-chain-sdk.git bafc178869fe35c6b835060d1cd4d2a39e171332
+source core/aura/aura-chain/aura-guard https://github.com/next-mirrorboards-aura/aura-guard.git 976341436cfd499e669cf97c661f8eff5d947261
+source core/mirrorboards/mirrorboards-chain/mirrorboards-chain-sdk https://github.com/next-mirrorboards-mirrorboards/mirrorboards-chain-sdk.git e5ed87ab1122d5ab6ae529d4dc4bdc01fa3cdbf6
