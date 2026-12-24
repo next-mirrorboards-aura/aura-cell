@@ -10,6 +10,7 @@ members = [
     "core/aura/aura-chain/aura-chain-sdk/aura-policy",
     "core/aura/aura-chain/aura-chain-sdk/aura-policy-cedar-diff",
     "core/aura/aura-chain/aura-chain-sdk/aura-seal",
+    "core/aura/aura-chain/aura-connector",
     "core/aura/aura-chain/aura-guard",
     "core-libraries/korea/korea/korea",
     "core-libraries/korea/korea/korea-build",
