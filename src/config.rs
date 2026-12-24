@@ -29,7 +29,11 @@
 //! - `AURA_CELL_SOCKET`: gniazdo, którym strażnik bierze od komórki swój port
 //!   ([`crate::handover`]), domyślnie [`crate::CELL_SOCKET`]; tylko w buildzie testów;
 //! - `AURA_CELL_GUARD_USER`: użytkownik strażnika, którego komórka przyjmuje na tym gnieździe,
-//!   domyślnie [`crate::GUARD_USER`]; tylko w buildzie testów.
+//!   domyślnie [`crate::GUARD_USER`]; tylko w buildzie testów;
+//! - `AURA_CELL_KEYS_SOCKET`, `AURA_CELL_CONNECTOR_USER`: gniazdo kluczy łącznika i jego użytkownik,
+//!   domyślnie [`crate::KEYS_SOCKET`] i [`crate::CONNECTOR_USER`]; tylko w buildzie testów;
+//! - `AURA_CELL_CONNECTOR_SOCKET`, `AURA_CELL_PROGRAM_USER`: gniazdo wywołań programu i jego użytkownik,
+//!   domyślnie [`crate::CONNECTOR_SOCKET`] i [`crate::PROGRAM_USER`]; tylko w buildzie testów.
 //!
 //! Kontener komórki i kontener strażnika dostają od operatora tę samą konfigurację strażnika
 //! (koperty, najem i usługę manifestu), a każdy proces czyta ją tą samą funkcją
@@ -41,6 +45,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+use aura_chain_sdk::cell::connections::{CONNECTOR_LIST, Connections, ConnectionsError};
 use aura_chain_sdk::cell::guard_config::OWN_PREFIXES;
 use aura_guard::config::Config;
 use korea::envelope::Variables;
@@ -76,8 +81,13 @@ pub enum ConfigError {
     Guard(String),
     #[error("AURA_CELL_POD_PROBES is {0:?}; it is 1 or unset")]
     PodProbes(String),
-    #[error("AURA_CELL_GUARD_USER is {0:?}; it is a number of a user or unset")]
-    GuardUser(String),
+    #[error("{variable} is {value:?}; it is a number of a user or unset")]
+    User {
+        variable: &'static str,
+        value: String,
+    },
+    #[error("AURA_CONNECTOR_LIST: {0}")]
+    Connections(#[from] ConnectionsError),
 }
 
 /// Czyta port komórki przez `lookup`; `0` to port od systemu.
@@ -111,33 +121,96 @@ pub fn pod_probes(lookup: impl Fn(&str) -> Option<String>) -> Result<bool, Confi
     }
 }
 
-/// Gniazdo, którym strażnik bierze swój port: w buildzie wydania zawsze [`crate::CELL_SOCKET`].
-#[cfg(not(debug_assertions))]
-pub fn socket(_lookup: impl Fn(&str) -> Option<String>) -> PathBuf {
-    crate::CELL_SOCKET.into()
+/// Gniazdo, którym strażnik bierze swój port.
+pub fn socket(lookup: impl Fn(&str) -> Option<String>) -> PathBuf {
+    socket_of(&lookup, "AURA_CELL_SOCKET", crate::CELL_SOCKET)
 }
 
-/// Gniazdo, którym strażnik bierze swój port: w buildzie testów z `AURA_CELL_SOCKET`.
+/// Gniazdo, z którego łącznik bierze klucze.
+pub fn keys_socket(lookup: impl Fn(&str) -> Option<String>) -> PathBuf {
+    socket_of(&lookup, "AURA_CELL_KEYS_SOCKET", crate::KEYS_SOCKET)
+}
+
+/// Gniazdo, na którym łącznik przyjmuje wywołania programu.
+pub fn connector_socket(lookup: impl Fn(&str) -> Option<String>) -> PathBuf {
+    socket_of(
+        &lookup,
+        "AURA_CELL_CONNECTOR_SOCKET",
+        crate::CONNECTOR_SOCKET,
+    )
+}
+
+/// Użytkownik strażnika.
+pub fn guard_user(lookup: impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
+    user_of(&lookup, "AURA_CELL_GUARD_USER", crate::GUARD_USER)
+}
+
+/// Użytkownik łącznika.
+pub fn connector_user(lookup: impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
+    user_of(&lookup, "AURA_CELL_CONNECTOR_USER", crate::CONNECTOR_USER)
+}
+
+/// Użytkownik programu.
+pub fn program_user(lookup: impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
+    user_of(&lookup, "AURA_CELL_PROGRAM_USER", crate::PROGRAM_USER)
+}
+
+/// Gniazdo ze zmiennej `variable` w buildzie testów; w buildzie wydania zawsze `default`.
+#[cfg(not(debug_assertions))]
+fn socket_of(
+    _lookup: &impl Fn(&str) -> Option<String>,
+    _variable: &'static str,
+    default: &str,
+) -> PathBuf {
+    default.into()
+}
+
+/// Gniazdo ze zmiennej `variable` w buildzie testów; w buildzie wydania zawsze `default`.
 #[cfg(debug_assertions)]
-pub fn socket(lookup: impl Fn(&str) -> Option<String>) -> PathBuf {
-    lookup("AURA_CELL_SOCKET")
-        .unwrap_or_else(|| crate::CELL_SOCKET.to_owned())
+fn socket_of(
+    lookup: &impl Fn(&str) -> Option<String>,
+    variable: &'static str,
+    default: &str,
+) -> PathBuf {
+    lookup(variable)
+        .unwrap_or_else(|| default.to_owned())
         .into()
 }
 
-/// Użytkownik strażnika: w buildzie wydania zawsze [`crate::GUARD_USER`].
+/// Użytkownik ze zmiennej `variable` w buildzie testów; w buildzie wydania zawsze `default`.
 #[cfg(not(debug_assertions))]
-pub fn guard_user(_lookup: impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
-    Ok(crate::GUARD_USER)
+fn user_of(
+    _lookup: &impl Fn(&str) -> Option<String>,
+    _variable: &'static str,
+    default: u32,
+) -> Result<u32, ConfigError> {
+    Ok(default)
 }
 
-/// Użytkownik strażnika: w buildzie testów z `AURA_CELL_GUARD_USER`.
+/// Użytkownik ze zmiennej `variable` w buildzie testów; w buildzie wydania zawsze `default`.
 #[cfg(debug_assertions)]
-pub fn guard_user(lookup: impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
-    match lookup("AURA_CELL_GUARD_USER") {
-        None => Ok(crate::GUARD_USER),
-        Some(value) => value.parse().map_err(|_| ConfigError::GuardUser(value)),
+fn user_of(
+    lookup: &impl Fn(&str) -> Option<String>,
+    variable: &'static str,
+    default: u32,
+) -> Result<u32, ConfigError> {
+    match lookup(variable) {
+        None => Ok(default),
+        Some(value) => value
+            .parse()
+            .map_err(|_| ConfigError::User { variable, value }),
     }
+}
+
+/// Lista połączeń usługi z koperty ([`CONNECTOR_LIST`]), gdy komórka ma łącznik (FW-338). Łącznik jest
+/// wtedy i tylko wtedy, gdy zmienna jest; pusta lista to błąd, a nie brak łącznika.
+pub fn connections(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<Connections>, ConfigError> {
+    let Some(text) = lookup(CONNECTOR_LIST) else {
+        return Ok(None);
+    };
+    Ok(Some(Connections::decode(&text)?))
 }
 
 /// Port ze zmiennej `variable` w buildzie testów; w buildzie wydania zawsze `default`.
@@ -282,7 +355,14 @@ mod tests {
         assert_eq!(probe_port(set), Ok(crate::PROBE_PORT));
         assert_eq!(pod_probes(|_| Some("1".to_owned())), Ok(false));
         assert_eq!(socket(set), PathBuf::from(crate::CELL_SOCKET));
+        assert_eq!(keys_socket(set), PathBuf::from(crate::KEYS_SOCKET));
+        assert_eq!(
+            connector_socket(set),
+            PathBuf::from(crate::CONNECTOR_SOCKET)
+        );
         assert_eq!(guard_user(set), Ok(crate::GUARD_USER));
+        assert_eq!(connector_user(set), Ok(crate::CONNECTOR_USER));
+        assert_eq!(program_user(set), Ok(crate::PROGRAM_USER));
     }
 
     /// W buildzie testów port sondy przyjmuje sam pod tylko z `AURA_CELL_POD_PROBES=1`.
@@ -443,22 +523,72 @@ mod tests {
         );
     }
 
-    /// W buildzie testów gniazdo i użytkownik strażnika przychodzą ze zmiennych.
+    /// W buildzie testów gniazda i użytkownicy przychodzą ze zmiennych, każdy ze swojej.
     #[cfg(debug_assertions)]
     #[test]
-    fn the_socket_and_the_user_of_the_guard() {
-        assert_eq!(socket(|_| None), PathBuf::from(crate::CELL_SOCKET));
-        assert_eq!(
-            socket(|name| (name == "AURA_CELL_SOCKET").then(|| "/tmp/s".to_owned())),
-            PathBuf::from("/tmp/s")
-        );
-        let user = |value: &'static str| {
-            guard_user(move |name| (name == "AURA_CELL_GUARD_USER").then(|| value.to_owned()))
+    fn the_sockets_and_the_users() {
+        type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+        type Socket = fn(Lookup) -> PathBuf;
+        let sockets: [(&str, Socket, &str); 3] = [
+            ("AURA_CELL_SOCKET", |l| socket(l), crate::CELL_SOCKET),
+            (
+                "AURA_CELL_KEYS_SOCKET",
+                |l| keys_socket(l),
+                crate::KEYS_SOCKET,
+            ),
+            (
+                "AURA_CELL_CONNECTOR_SOCKET",
+                |l| connector_socket(l),
+                crate::CONNECTOR_SOCKET,
+            ),
+        ];
+        for (variable, read, default) in sockets {
+            assert_eq!(read(&|_| None), PathBuf::from(default));
+            let set = |name: &str| (name == variable).then(|| "/tmp/s".to_owned());
+            assert_eq!(read(&set), PathBuf::from("/tmp/s"));
+        }
+
+        type User = fn(Lookup) -> Result<u32, ConfigError>;
+        let users: [(&'static str, User, u32); 3] = [
+            ("AURA_CELL_GUARD_USER", |l| guard_user(l), crate::GUARD_USER),
+            (
+                "AURA_CELL_CONNECTOR_USER",
+                |l| connector_user(l),
+                crate::CONNECTOR_USER,
+            ),
+            (
+                "AURA_CELL_PROGRAM_USER",
+                |l| program_user(l),
+                crate::PROGRAM_USER,
+            ),
+        ];
+        for (variable, read, default) in users {
+            let user =
+                |value: &str| read(&|name: &str| (name == variable).then(|| value.to_owned()));
+            assert_eq!(read(&|_| None), Ok(default));
+            assert_eq!(user("0"), Ok(0));
+            for bad in ["", "-1", "root", "4294967296"] {
+                let value = bad.to_owned();
+                assert_eq!(user(bad), Err(ConfigError::User { variable, value }));
+            }
+        }
+    }
+
+    /// Łącznik jest tylko z niepustą, dobrą listą; pusta lista to błąd, a nie komórka bez łącznika.
+    #[test]
+    fn a_connector_comes_with_its_list() {
+        let read = |list: Option<&str>| {
+            let list = list.map(str::to_owned);
+            connections(move |name| (name == "AURA_CONNECTOR_LIST").then(|| list.clone())?)
         };
-        assert_eq!(guard_user(|_| None), Ok(crate::GUARD_USER));
-        assert_eq!(user("0"), Ok(0));
-        for bad in ["", "-1", "root", "4294967296"] {
-            assert_eq!(user(bad), Err(ConfigError::GuardUser(bad.to_owned())));
+        assert!(read(None).unwrap().is_none());
+        let list = r#"[{"methods":["/a.v1.A/B"],"name":"files","resource":9,"service":7,"target":"mania/xs3"}]"#;
+        assert_eq!(read(Some(list)).unwrap().unwrap().encode(), list);
+        for bad in ["[]", "", " "] {
+            assert!(
+                matches!(read(Some(bad)), Err(ConfigError::Connections(_))),
+                "{bad:?}"
+            );
         }
     }
 

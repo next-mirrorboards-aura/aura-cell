@@ -19,10 +19,14 @@
 //! - [`inbox`]: skrzynka sekretów `serve`, łącze i klucze ofert razem (tylko Linux);
 //! - [`secrets`]: klucz HPKE oferty i otwarcie pakietu w `serve`;
 //! - [`token`]: katalog pliku tokenu strażnika w wolumenie tokenu, który zakłada nadzorca;
+//! - [`connector`]: klucze łącznika (crate `aura-connector`) po stronie `serve`: skąd są, komu idą
+//!   i kiedy znikają (tylko Linux);
 //! - [`config`]: ustawienia `AURA_CELL_*` od operatora.
 
 pub mod binding;
 pub mod config;
+#[cfg(target_os = "linux")]
+pub mod connector;
 #[cfg(target_os = "linux")]
 pub mod control;
 #[cfg(target_os = "linux")]
@@ -68,3 +72,15 @@ pub const GUARD_USER: u32 = 64792;
 /// Gniazdo w wolumenie wspólnym dla kontenera komórki i kontenera strażnika, którym strażnik
 /// bierze swój port ([`handover`]); katalog to `CellLinkPath` w SDK Go.
 pub const CELL_SOCKET: &str = "/run/aura-cell/cell.sock";
+
+/// Użytkownik kontenera łącznika: jedyny, któremu `serve` podaje klucze łącznika ([`connector`]).
+pub const CONNECTOR_USER: u32 = 64791;
+
+/// Użytkownik kontenera programu, nadawany przez operatora: jedyny, od którego łącznik przyjmuje wywołania.
+pub const PROGRAM_USER: u32 = 64793;
+
+/// Gniazdo kluczy łącznika, w tym samym wolumenie co [`CELL_SOCKET`]; jest tylko w komórce z łącznikiem.
+pub const KEYS_SOCKET: &str = "/run/aura-cell/keys.sock";
+
+/// Gniazdo wywołań programu, w wolumenie, do którego pisze tylko łącznik.
+pub const CONNECTOR_SOCKET: &str = "/run/aura-connector/connector.sock";

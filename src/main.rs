@@ -1,11 +1,13 @@
-//! `aura-cell`: komórka TEE (tylko Linux), jeden obraz dla dwóch kontenerów poda:
+//! `aura-cell`: komórka TEE (tylko Linux), jeden obraz dla kontenerów komórki w podzie:
 //!
 //! - kontener komórki: `aura-cell` to nadzorca ([`aura_cell::supervisor`]), który wiąże port
 //!   komórki, port strażnika i port sondy, a jego dziecko `aura-cell serve` daje raport atestacji
 //!   przez HTTPS, przyjmuje sekrety i odpowiada sondom kubeleta
 //!   ([`aura_cell::server::answer_probes`]);
 //! - kontener strażnika: `aura-cell guard` to nadzorca, a jego dziecko `aura-cell guard serve`
-//!   strażnik aury (crate `aura-guard`, AF-Q278).
+//!   strażnik aury (crate `aura-guard`, AF-Q278);
+//! - kontener łącznika, tylko przy niepustej liście połączeń (FW-338): `aura-cell connector` to nadzorca,
+//!   a jego dziecko `aura-cell connector serve` łącznik usługi (crate `aura-connector`).
 //!
 //! Dziecko dostaje swoje gniazda przez gniazdo sterujące ([`aura_cell::control`]), a strażnik swój
 //! port i łącze z `serve` przez gniazdo we wspólnym wolumenie ([`aura_cell::handover`]).
@@ -32,6 +34,7 @@ mod cell {
 
     use aura_cell::binding::Binding;
     use aura_cell::config::{self, Source};
+    use aura_cell::connector::Connector;
     use aura_cell::control::{self, Control, Receiver};
     use aura_cell::guard_link::GuardLink;
     use aura_cell::handover::{self, Port};
@@ -42,6 +45,7 @@ mod cell {
     use aura_cell::server::{self, Cell, Limits};
     use aura_cell::source::PodAddresses;
     use aura_cell::supervisor::{self, Child};
+    use aura_connector::held::Held;
     use aura_guard::life::Started;
     use korea::envelope::Envelope as _;
     use korea::server::{Server, ServerEnvelope};
@@ -64,8 +68,10 @@ mod cell {
             ["serve"] => serve(),
             ["guard"] => supervise_the_guard(),
             ["guard", "serve"] => guard(),
+            ["connector"] => supervise_the_connector(),
+            ["connector", "serve"] => connector(),
             _ => {
-                eprintln!("usage: aura-cell [guard] [serve]");
+                eprintln!("usage: aura-cell [guard | connector] [serve]");
                 return ExitCode::from(2);
             }
         };
@@ -163,6 +169,8 @@ mod cell {
         config::guard_user(variable)?;
         let (guard, _) = config::guard_config(std::env::vars_os(), guard_port)?;
         Recipient::of(&guard)?;
+        config::connections(variable)?;
+        config::connector_user(variable)?;
 
         let serve = child(
             &["serve"],
@@ -220,6 +228,10 @@ mod cell {
         }
         let (guard, _) = config::guard_config(std::env::vars_os(), config::guard_port(variable)?)?;
         let recipient = Recipient::of(&guard)?;
+        let connector = config::connections(variable)?.map(|connections| {
+            let clock = aura_connector::held::system_clock();
+            Arc::new(Connector::new(&guard, connections, clock))
+        });
         let control = control_socket()?;
         let Some(Control::Cell([listener, probe])) = control::receive(&control)? else {
             return Err(
@@ -231,12 +243,15 @@ mod cell {
         let inbox = Arc::new(Inbox::new(
             recipient,
             Arc::clone(&link),
-            Arc::new(CellOpener),
+            Arc::new(CellOpener {
+                connector: connector.is_some(),
+            }),
         ));
         let cell = Arc::new(Cell {
             reporter: reporter()?,
             binding: Binding::generate()?,
             inbox: Arc::clone(&inbox),
+            connector: connector.clone(),
             pod: PodAddresses::read(Path::new("/proc"))?,
         });
         let limits = Limits {
@@ -245,6 +260,8 @@ mod cell {
         };
         let path = config::socket(variable);
         let user = config::guard_user(variable)?;
+        let keys = config::keys_socket(variable);
+        let connector_user = config::connector_user(variable)?;
 
         runtime()?.block_on(async move {
             // Dziecko nigdy nie wiąże portu samo: gniazda od nadzorcy albo błąd.
@@ -254,6 +271,11 @@ mod cell {
             tracing::info!(%address, platform = cell.reporter.platform().name(), "serving");
 
             tokio::spawn(inbox.follow());
+            if let Some(connector) = connector {
+                let listener = aura_connector::socket::listen(&keys)?;
+                let link = Arc::clone(&link);
+                tokio::spawn(async move { connector.run(listener, connector_user, &link).await });
+            }
             let mut link = Some(link);
             let stopping = stopped(Receiver::new(control)?, move |message| {
                 let (Control::Guard(guard), Some(link)) = (message, link.take()) else {
@@ -345,6 +367,42 @@ mod cell {
                 served??;
             }
             outcome
+        })
+    }
+
+    /// Nadzorca łącznika.
+    fn supervise_the_connector() -> Outcome {
+        hide()?;
+        config::program_user(variable)?;
+        let connector = child(&["connector", "serve"], &[], Vec::new())?;
+        runtime()?.block_on(supervisor::supervise(connector, std::future::pending()))?;
+
+        Ok(())
+    }
+
+    /// Dziecko łącznika (`aura_connector`): najpierw słucha programu, potem łączy się z `serve` po klucze,
+    /// więc program, który dzwoni od razu, dostaje odmowę z powodem, a nie brak gniazda. Koniec łącza zabiera
+    /// klucze, a następne łącze daje je znowu.
+    fn connector() -> Outcome {
+        harden()?;
+        let program = config::program_user(variable)?;
+        let calls = config::connector_socket(variable);
+        let keys = config::keys_socket(variable);
+        let control = control_socket()?;
+
+        runtime()?.block_on(async move {
+            let listener = aura_connector::socket::listen(&calls)?;
+            tracing::info!(at = %calls.display(), "taking the calls of the program");
+            let held = Arc::new(Held::new(aura_connector::held::system_clock()));
+            let stopping = stopped(Receiver::new(control)?, |_| {
+                Err("a socket for the connector from its supervisor".into())
+            });
+            tokio::select! {
+                outcome = stopping => outcome,
+                never = aura_connector::calls::serve(&listener, program, Arc::clone(&held)) => match never {},
+                never = aura_connector::link::follow(&keys, &held) => match never {},
+                never = held.expire() => match never {},
+            }
         })
     }
 

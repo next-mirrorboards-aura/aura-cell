@@ -13,9 +13,10 @@
 //!   otwiera go kluczem oferty i podaje klucz stanu strażnikowi tej samej generacji łącza. 200
 //!   to `{"outcome": "accepted" | "already_held", "held": <base64 dowodu trzymania klucza>}`;
 //!   409 `key_held` i 422 pozostałe odmowy niosą tekst `<kod>: <szczegół>`.
-//! - `GET /info` daje `{"tee_platform", "protocol_version", "tls_public_key", "guard"}`;
+//! - `GET /info` daje `{"tee_platform", "protocol_version", "tls_public_key", "guard", "connector"}`;
 //!   `guard` to `null` bez łącza ze strażnikiem albo `{"generation", "stage"}` (stan `null`, zanim
-//!   strażnik go podał), bez powodu stanu (N2 przeglądu planu S4).
+//!   strażnik go podał), bez powodu stanu (N2 przeglądu planu S4); `connector` to `null` w komórce bez
+//!   łącznika albo jego stan ([`crate::connector::Info`]).
 //!
 //! Sondom `httpGet` kubeleta `serve` odpowiada osobno, na porcie sondy, zwykłym HTTP/1.1 bez TLS
 //! ([`answer_probes`]):
@@ -73,18 +74,19 @@ use aura_chain_sdk::secrets::MOST_PACKAGE_BYTES;
 use mirrorboards_chain_sdk::envelope::Suite;
 
 use crate::binding::{Binding, BindingError};
+use crate::connector::{self, Connector};
 use crate::guard_link::LinkFailure;
 use crate::inbox::{Inbox, Unavailable};
 use crate::link::{Deliver, FrameId, Outcome, RefusalCode};
 use crate::rate::{Bucket, REPORT_BURST, REPORTS_PER_SECOND};
 use crate::ready::NotReady;
 use crate::report::Reporter;
-use crate::secrets::Recipient;
+use crate::secrets::{Package, Recipient};
 use crate::source::{MAX_CONNECTIONS_PER_SOURCE, PodAddresses, Rates, Share, Shares, Source};
 
-/// Wersja protokołu w `/info`: 6 od najmu w `report_data`; 5 to `report_data` ze znacznikiem
+/// Wersja protokołu w `/info`: 7 od łącznika w `/info` i w pakiecie; 6 od najmu w `report_data`; 5 to `report_data` ze znacznikiem
 /// rodzaju bez najmu (FW-279), a 4 sidecar Go, który niósł nonce bez zmian.
-pub const PROTOCOL_VERSION: &str = "6";
+pub const PROTOCOL_VERSION: &str = "7";
 
 /// Najdłuższe uzgadnianie TLS i najdłuższe czekanie na nagłówki żądania.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -104,6 +106,9 @@ pub const STARTED_PATH: &str = "/started";
 /// Ścieżka sondy startu strażnika (`ProbeGuardedPath` w SDK Go).
 pub const GUARDED_PATH: &str = "/guarded";
 
+/// Ścieżka sondy startu łącznika (`ProbeConnectedPath` w SDK Go).
+pub const CONNECTED_PATH: &str = "/connected";
+
 /// Ścieżka sondy gotowości (`ProbeReadyPath` w SDK Go).
 pub const READY_PATH: &str = "/ready";
 
@@ -112,6 +117,9 @@ pub const PROBE_OK: &str = "ok";
 
 /// Ciało 503 sondy startu strażnika: `serve` nie ma z nim łącza.
 pub const NOT_GUARDED: &str = "the cell has no guard";
+
+/// Ciało 503 sondy startu łącznika: `serve` nie ma z nim łącza.
+pub const NOT_CONNECTED: &str = "the cell has no connector";
 
 /// Przedrostek ciała 503 sondy gotowości; za nim idzie zdanie [`NotReady`].
 pub const NOT_READY: &str = "the cell is not ready: ";
@@ -274,6 +282,8 @@ pub struct Cell {
     pub binding: Binding,
     /// Adresat pakietów (jego najem wiąże każdy raport), łącze ze strażnikiem i klucze ofert.
     pub inbox: Arc<Inbox>,
+    /// Klucze łącznika, gdy komórka go ma.
+    pub connector: Option<Arc<Connector>>,
     /// Adresy interfejsów poda: połączenie z nich to sam pod ([`Source`]).
     pub pod: PodAddresses,
 }
@@ -310,6 +320,7 @@ struct InfoResponse<'a> {
     protocol_version: &'a str,
     tls_public_key: String,
     guard: Option<GuardInfo>,
+    connector: Option<connector::Info>,
 }
 
 #[derive(Serialize)]
@@ -510,7 +521,7 @@ impl ProbeSeats {
     }
 }
 
-/// Odpowiedź na żądanie sondy: [`STARTED_PATH`], [`GUARDED_PATH`] i [`READY_PATH`] tylko `GET`, ciała żądania nie
+/// Odpowiedź na żądanie sondy: [`STARTED_PATH`], [`GUARDED_PATH`], [`CONNECTED_PATH`] i [`READY_PATH`] tylko `GET`, ciała żądania nie
 /// czyta. 200 [`PROBE_OK`], 503 ze zdaniem z listy, 404 albo 405; nigdy 3xx.
 fn probe_response<B>(cell: &Cell, request: &Request<B>) -> Response<Full<Bytes>> {
     match (request.uri().path(), request.method()) {
@@ -519,6 +530,13 @@ fn probe_response<B>(cell: &Cell, request: &Request<B>) -> Response<Full<Bytes>>
             true => text(StatusCode::OK, PROBE_OK),
             false => text(StatusCode::SERVICE_UNAVAILABLE, NOT_GUARDED),
         },
+        (CONNECTED_PATH, &Method::GET) => {
+            let connector = cell.connector.as_ref();
+            match connector.is_some_and(|connector| connector.connected()) {
+                true => text(StatusCode::OK, PROBE_OK),
+                false => text(StatusCode::SERVICE_UNAVAILABLE, NOT_CONNECTED),
+            }
+        }
         (READY_PATH, &Method::GET) => match cell.inbox.readiness() {
             Ok(()) => text(StatusCode::OK, PROBE_OK),
             Err(why) => respond(
@@ -527,7 +545,7 @@ fn probe_response<B>(cell: &Cell, request: &Request<B>) -> Response<Full<Bytes>>
                 Bytes::from(format!("{NOT_READY}{why}")),
             ),
         },
-        (STARTED_PATH | GUARDED_PATH | READY_PATH, _) => {
+        (STARTED_PATH | GUARDED_PATH | CONNECTED_PATH | READY_PATH, _) => {
             text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         }
         _ => text(StatusCode::NOT_FOUND, "not found"),
@@ -767,6 +785,16 @@ async fn secrets(
             }
         };
 
+    // Zła część łącznika to odmowa całej dostawy, zanim strażnik dostanie klucz.
+    let part = match (&cell.connector, &opened.connector) {
+        (None, None) => None,
+        (Some(connector), Some(secret)) => match connector.part(secret, opened.issued_at) {
+            Ok(part) => Some((connector, part)),
+            Err(why) => return wrong_secrets(&why.to_string()),
+        },
+        _ => return wrong_secrets("the keys of a connector and a connector come together"),
+    };
+
     let Recipient {
         lease,
         service,
@@ -787,7 +815,23 @@ async fn secrets(
         service,
         lease,
     };
-    match cell.inbox.link.deliver(generation, deliver).await {
+    let outcome = cell.inbox.link.deliver(generation, deliver).await;
+    // Strażnik widział pakiet i go nie odrzucił. `key_held` też się liczy: strażnik ma już klucz stanu,
+    // a klucze łącznika odświeżają się i wtedy (FW-333).
+    if let Some((connector, part)) = part
+        && matches!(
+            outcome,
+            Ok(Outcome::Accepted { .. }
+                | Outcome::AlreadyHeld { .. }
+                | Outcome::Refused {
+                    code: RefusalCode::KeyHeld,
+                    ..
+                })
+        )
+    {
+        connector.keep(part);
+    }
+    match outcome {
         Ok(Outcome::Accepted { held }) => {
             tracing::info!(generation, "the guard took a state key");
             json(&SecretsResponse {
@@ -837,7 +881,15 @@ fn info(cell: &Cell) -> Response<Full<Bytes>> {
         protocol_version: PROTOCOL_VERSION,
         tls_public_key: STANDARD.encode(cell.binding.spki()),
         guard,
+        connector: cell.connector.as_ref().map(|connector| connector.info()),
     })
+}
+
+/// Odmowa pakietu, którego sekrety nie są sekretami tej komórki; szczegół nie niesie ich treści.
+fn wrong_secrets(detail: &str) -> Response<Full<Bytes>> {
+    let code = Package::WrongSecrets.name();
+    tracing::info!(code, detail, "a package refused");
+    refused(StatusCode::UNPROCESSABLE_ENTITY, code, detail)
 }
 
 /// Nazwana odmowa: `<kod>` albo `<kod>: <szczegół>`.

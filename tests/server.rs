@@ -17,6 +17,7 @@ use std::time::Duration;
 use std::os::fd::OwnedFd;
 
 use aura_cell::binding::Binding;
+use aura_cell::connector::Connector;
 use aura_cell::guard_link::GuardLink;
 use aura_cell::inbox::Inbox;
 use aura_cell::link::{
@@ -27,8 +28,8 @@ use aura_cell::secrets::{
     OFFER_LIFETIME, OfferKey, OpenRefusal, Opened, Opener, Package, Recipient,
 };
 use aura_cell::server::{
-    Cell, GUARDED_PATH, Limits, MAX_PROBES_PER_SOURCE, NOT_GUARDED, NOT_READY, PROBE_CONNECTION,
-    PROBE_OK, READY_PATH, STARTED_PATH, listen, listen_probe, serve,
+    CONNECTED_PATH, Cell, GUARDED_PATH, Limits, MAX_PROBES_PER_SOURCE, NOT_CONNECTED, NOT_GUARDED,
+    NOT_READY, PROBE_CONNECTION, PROBE_OK, READY_PATH, STARTED_PATH, listen, listen_probe, serve,
 };
 use aura_cell::source::PodAddresses;
 use aura_chain_sdk::cell::lease::Lease;
@@ -112,7 +113,8 @@ struct Running {
 }
 
 /// Atrapa klucza oferty: pakiet to `klucz publiczny ‖ klucz stanu ‖ u64be czas ‖ u64be
-/// wysokość`; otwiera się tylko dla swojego klucza i odbiorcy z usługą [`SERVICE`].
+/// wysokość`, a za nimi ewentualny sekret łącznika; otwiera się tylko dla swojego klucza i odbiorcy
+/// z usługą [`SERVICE`].
 #[derive(Debug)]
 struct FakeKey([u8; 32]);
 
@@ -122,9 +124,9 @@ impl OfferKey for FakeKey {
     }
 
     fn open(&self, package: &[u8], recipient: &Recipient) -> Result<Opened, OpenRefusal> {
-        let package: &[u8; 80] = package
-            .try_into()
-            .map_err(|_| OpenRefusal::Kept(Package::Format))?;
+        let (package, connector) = package
+            .split_first_chunk::<80>()
+            .ok_or(OpenRefusal::Kept(Package::Format))?;
         if package[..32] != self.0 {
             return Err(OpenRefusal::Kept(Package::Decrypt));
         }
@@ -142,6 +144,7 @@ impl OfferKey for FakeKey {
             },
             issued_at: u64::from_be_bytes(package[64..72].try_into().unwrap()),
             min_height: u64::from_be_bytes(package[72..80].try_into().unwrap()),
+            connector: (!connector.is_empty()).then(|| Zeroizing::new(connector.to_vec())),
         })
     }
 }
@@ -336,15 +339,16 @@ impl Running {
     /// Komórka testu z kluczami ofert z `opener`.
     async fn start_opening(reporter: Reporter, limits: Limits, opener: Arc<dyn Opener>) -> Running {
         let recipient = Recipient::told(&ready(GuardStage::AwaitingSecrets));
-        Running::start_for(recipient, reporter, limits, opener).await
+        Running::start_for(recipient, reporter, limits, opener, None).await
     }
 
-    /// Komórka testu, której strażnik to `recipient`.
+    /// Komórka testu, której strażnik to `recipient`, z łącznikiem `connector` albo bez.
     async fn start_for(
         recipient: Recipient,
         reporter: Reporter,
         limits: Limits,
         opener: Arc<dyn Opener>,
+        connector: Option<Arc<Connector>>,
     ) -> Running {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -357,6 +361,7 @@ impl Running {
             reporter,
             binding: Binding::generate().unwrap(),
             inbox,
+            connector,
             pod: PodAddresses::default(),
         });
         let (stop, stopped) = oneshot::channel::<()>();
@@ -626,6 +631,7 @@ async fn the_report_binds_the_key_of_the_tls_session_to_the_nonce() {
     assert_eq!(
         keys(&info_json),
         [
+            "connector",
             "guard",
             "protocol_version",
             "tee_platform",
@@ -633,8 +639,9 @@ async fn the_report_binds_the_key_of_the_tls_session_to_the_nonce() {
         ]
     );
     assert_eq!(info_json["guard"], Value::Null, "no guard yet");
+    assert_eq!(info_json["connector"], Value::Null, "a cell without one");
     assert_eq!(info_json["tee_platform"], "dev");
-    assert_eq!(info_json["protocol_version"], "6");
+    assert_eq!(info_json["protocol_version"], "7");
     assert_eq!(
         decode(&info_json["tls_public_key"]),
         info.spki,
@@ -1196,6 +1203,7 @@ async fn the_cell_listens_on_ipv6_and_ipv4_at_once() {
             Arc::new(GuardLink::default()),
             Arc::new(FakeOpener::default()),
         )),
+        connector: None,
         pod: PodAddresses::default(),
     });
     let (stop, stopped) = oneshot::channel::<()>();
@@ -1502,7 +1510,8 @@ async fn a_real_package_reaches_a_real_guard() {
             pod_secrets: true,
             ..TESTS
         },
-        Arc::new(aura_cell::secrets::CellOpener),
+        Arc::new(aura_cell::secrets::CellOpener { connector: false }),
+        None,
     )
     .await;
     guard.start(&cell, 1).await;
@@ -1963,6 +1972,359 @@ async fn one_source_holds_at_most_its_share_of_connections() {
     assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
 
     cell.stop().await;
+}
+
+/// Łącznik komórki (FW-333, FW-338): prawdziwa część, prawdziwe łącze i atrapa strażnika.
+mod connected {
+    use super::*;
+
+    use aura_chain_sdk::cell::connections::{Connection, Connections};
+    use aura_chain_sdk::cell::connector::KEYS_FOR;
+    use aura_chain_sdk::proto::aura::cell::v1::ConnectorSecrets;
+    use aura_chain_sdk::proto::aura::keys::v1::{Keyless, Withheld};
+    use aura_connector::held::{Held, Keys, system_clock};
+    use buffa::Message as _;
+    use mirrorboards_chain_sdk::delegation;
+    use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::{
+        DelegationContent, DelegationKind,
+    };
+
+    const SERVICE_KEY: [u8; 32] = [9; 32];
+
+    pub(super) fn list() -> Connections {
+        let connection = |name: &str, resource| Connection {
+            methods: vec!["/aura.xs3.v1.Bucket/GetObject".to_owned()],
+            name: name.to_owned(),
+            resource: Some(resource),
+            service: 9,
+            target: "aura/xs3".to_owned(),
+        };
+        Connections::new(vec![connection("closed", 12), connection("plain", 15)]).unwrap()
+    }
+
+    pub(super) fn now() -> u64 {
+        system_clock()()
+    }
+
+    /// Sekret łącznika komórki z najmem `lease` w dostawie z chwili `issued_at`.
+    pub(super) fn secret(lease: &str, issued_at: u64) -> Vec<u8> {
+        let key = k256::ecdsa::SigningKey::from_slice(&SERVICE_KEY).unwrap();
+        let content = DelegationContent {
+            chain_id: "mirrorboards-test".to_owned(),
+            identity: 41,
+            kind: DelegationKind::DELEGATION_KIND_SERVICE.into(),
+            key: key
+                .verifying_key()
+                .to_encoded_point(true)
+                .as_bytes()
+                .to_vec(),
+            installation: "aura-test".to_owned(),
+            lease: lease.to_owned(),
+            ..Default::default()
+        };
+        ConnectorSecrets {
+            delegation: delegation::sign(&content, &[7; 32]).unwrap(),
+            signing_key: SERVICE_KEY.to_vec(),
+            withheld: vec![Withheld {
+                resource: 12,
+                reason: "role".to_owned(),
+                ..Default::default()
+            }],
+            keyless: vec![Keyless {
+                resource: 15,
+                ..Default::default()
+            }],
+            expires_at: issued_at + KEYS_FOR,
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    /// Komórka z łącznikiem i konfiguracja jej strażnika.
+    struct Connected {
+        cell: Running,
+        guard: RealGuard,
+        keys: tempfile::TempDir,
+        generation: std::cell::Cell<u64>,
+    }
+
+    impl Connected {
+        async fn start() -> Connected {
+            let guard = RealGuard::new();
+            let connector = Arc::new(Connector::new(&guard.config, list(), system_clock()));
+            // Test dostarcza częściej, niż komórka bierze od jednego nadawcy.
+            let limits = Limits {
+                pod_secrets: true,
+                reports_per_second: 100,
+                report_burst: 100,
+                ..TESTS
+            };
+            let cell = Running::start_for(
+                Recipient::of(&guard.config).unwrap(),
+                Reporter::Dev,
+                limits,
+                Arc::new(FakeOpener::default()),
+                Some(Arc::clone(&connector)),
+            )
+            .await;
+            let keys = tempfile::tempdir().unwrap();
+            let listener = aura_connector::socket::listen(&keys.path().join("keys.sock")).unwrap();
+            let (user, link) = (rustix::process::getuid().as_raw(), Arc::clone(&cell.link));
+            tokio::spawn(async move { connector.run(listener, user, &link).await });
+            Connected {
+                cell,
+                guard,
+                keys,
+                generation: std::cell::Cell::new(0),
+            }
+        }
+
+        fn stage(&self, stage: GuardStage) -> Ready {
+            let Recipient {
+                lease,
+                service,
+                epoch,
+                config_hash,
+                sender,
+            } = Recipient::of(&self.guard.config).unwrap();
+            Ready {
+                stage,
+                service,
+                config_hash,
+                lease,
+                sender,
+                epoch,
+            }
+        }
+
+        /// Nowe łącze ze strażnikiem w stanach `states`, który na dostawę odpowiada `outcome`.
+        async fn guard(&self, states: &[GuardStage], outcome: Outcome) -> FakeGuard {
+            self.generation.set(self.generation.get() + 1);
+            let states = states.iter().map(|stage| self.stage(*stage)).collect();
+            link_guard(&self.cell, self.generation.get(), states, move |_| {
+                Some(outcome.clone())
+            })
+            .await
+        }
+
+        /// Dostawa z chwili `issued_at` z sekretem łącznika `connector`.
+        async fn deliver(&self, issued_at: u64, connector: &[u8]) -> Answer {
+            let quote = call(self.cell.address, "POST", "/quote", &secrets_quote()).await;
+            let key = decode(&quote.json()["hpke_key"]);
+            let package = [
+                &key[..],
+                &STATE_KEY[..],
+                &issued_at.to_be_bytes()[..],
+                &5u64.to_be_bytes()[..],
+                connector,
+            ]
+            .concat();
+            deliver(self.cell.address, &package).await
+        }
+
+        async fn info(&self) -> Value {
+            call(self.cell.address, "GET", "/info", b"").await.json()["connector"].clone()
+        }
+
+        /// Czeka, aż stan łącznika w `/info` będzie `want`.
+        async fn becomes(&self, want: Value) {
+            let mut last = Value::Null;
+            for _ in 0..200 {
+                last = self.info().await;
+                if last == want {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("{last}, want {want}");
+        }
+
+        /// Łącznik tej komórki: jego klucze i zadanie, które je bierze.
+        fn connector(&self) -> (Arc<Held>, JoinHandle<()>) {
+            let held = Arc::new(Held::new(system_clock()));
+            let (path, taken) = (self.keys.path().join("keys.sock"), Arc::clone(&held));
+            let task = tokio::spawn(async move {
+                aura_connector::link::follow(&path, &taken).await;
+            });
+            (held, task)
+        }
+    }
+
+    fn awaiting() -> Value {
+        json!({ "state": "awaiting", "issued_at": null, "expires_at": null })
+    }
+
+    fn holds(issued_at: u64) -> Value {
+        json!({ "state": "held", "issued_at": issued_at, "expires_at": issued_at + KEYS_FOR })
+    }
+
+    fn refusal(code: RefusalCode) -> Outcome {
+        Outcome::Refused {
+            code,
+            text: "a test".to_owned(),
+        }
+    }
+
+    /// Klucze łącznika idą do niego po każdej odpowiedzi, która mówi, że strażnik ma klucz stanu, a po
+    /// innej zostają poprzednie. Łącznik po restarcie dostaje te same, a sonda startu widzi łącze.
+    #[tokio::test]
+    async fn the_connector_has_the_keys_of_the_last_delivery_the_guard_took() {
+        let cell = Connected::start().await;
+        let _guard = cell
+            .guard(
+                &[GuardStage::AwaitingSecrets],
+                Outcome::Accepted { held: [1; 32] },
+            )
+            .await;
+        let probe = cell.cell.probe;
+        assert_eq!(
+            ask(probe, CONNECTED_PATH).await,
+            (Some(503), NOT_CONNECTED.to_owned())
+        );
+        assert_eq!(cell.info().await, awaiting());
+
+        // Bez łącznika `serve` ma klucze, a łącznik jeszcze nie.
+        let start = now() - 600;
+        let lease = lease().to_string();
+        let answer = cell.deliver(start, &secret(&lease, start)).await;
+        assert_eq!(answer.status, 200, "{}", answer.text());
+        assert_eq!(
+            cell.info().await,
+            json!({ "state": "held", "issued_at": null, "expires_at": start + KEYS_FOR })
+        );
+        let (held, task) = cell.connector();
+        cell.becomes(holds(start)).await;
+        assert_eq!(
+            ask(probe, CONNECTED_PATH).await,
+            (Some(200), PROBE_OK.to_owned())
+        );
+        let Keys::Held(part) = held.now() else {
+            panic!("{held:?}");
+        };
+        assert_eq!(part.owner.service, SERVICE);
+        assert_eq!(part.owner.lease, lease);
+        assert_eq!(part.connections.encode(), list().encode());
+        assert_eq!(part.keys.withheld(12), Some("role"));
+
+        let answers = [
+            (Outcome::AlreadyHeld { held: [1; 32] }, 200, true),
+            (refusal(RefusalCode::KeyHeld), 409, true),
+            (refusal(RefusalCode::IssuedLater), 422, false),
+            (refusal(RefusalCode::NotForThisGuard), 422, false),
+        ];
+        let mut last = start;
+        for (at, (outcome, status, taken)) in (1..).zip(answers) {
+            let _guard = cell.guard(&[GuardStage::Serving], outcome).await;
+            let issued_at = start + 60 * at;
+            let answer = cell.deliver(issued_at, &secret(&lease, issued_at)).await;
+            assert_eq!(answer.status, status);
+            if taken {
+                last = issued_at;
+            }
+            cell.becomes(holds(last)).await;
+        }
+
+        // Starsza dostawa, którą strażnik wziął, nie cofa kluczy.
+        let _guard = cell
+            .guard(
+                &[GuardStage::Serving],
+                Outcome::AlreadyHeld { held: [1; 32] },
+            )
+            .await;
+        let answer = cell.deliver(start, &secret(&lease, start)).await;
+        assert_eq!(answer.status, 200);
+        cell.becomes(holds(last)).await;
+
+        task.abort();
+        cell.becomes(json!({ "state": "held", "issued_at": null, "expires_at": last + KEYS_FOR }))
+            .await;
+        assert_eq!(ask(probe, CONNECTED_PATH).await.0, Some(503));
+        let (_held, _task) = cell.connector();
+        cell.becomes(holds(last)).await;
+        cell.cell.stop().await;
+    }
+
+    /// Część innej komórki, część w złym zapisie i brak części to odmowa całej dostawy, zanim strażnik
+    /// cokolwiek dostanie.
+    #[tokio::test]
+    async fn a_delivery_with_a_wrong_part_does_not_reach_the_guard() {
+        let cell = Connected::start().await;
+        let accepted = Outcome::Accepted { held: [1; 32] };
+        let guard = cell.guard(&[GuardStage::AwaitingSecrets], accepted).await;
+        let start = now();
+        let lease = lease().to_string();
+        let good = secret(&lease, start);
+        for (what, part, says) in [
+            ("no part", &[][..], "come together"),
+            (
+                "another lease",
+                &secret(&lease_at(1).to_string(), start),
+                "not for the lease",
+            ),
+            ("cut short", &good[..good.len() - 1], "message"),
+            ("of another time", &secret(&lease, start + 60), "expire"),
+        ] {
+            let answer = cell.deliver(start, part).await;
+            let text = answer.text();
+            assert_eq!(answer.status, 422, "{what}: {text}");
+            assert!(
+                text.starts_with("wrong_secrets: ") && text.contains(says),
+                "{what}: {text}"
+            );
+        }
+        assert!(guard.taken.try_recv().is_err(), "the guard got a delivery");
+        assert_eq!(cell.info().await, awaiting());
+
+        // Próba dodatnia: ta sama droga z dobrą częścią.
+        assert_eq!(cell.deliver(start, &good).await.status, 200);
+        assert!(guard.taken.recv_timeout(Duration::from_secs(5)).is_ok());
+
+        // Komórka bez łącznika odmawia pakietu z jego częścią.
+        let plain = Running::for_secrets().await;
+        let accepted = || Some(Outcome::Accepted { held: [1; 32] });
+        let states = vec![ready(GuardStage::AwaitingSecrets)];
+        let guard = link_guard(&plain, 1, states, move |_| accepted()).await;
+        let quote = call(plain.address, "POST", "/quote", &secrets_quote()).await;
+        let key = decode(&quote.json()["hpke_key"]);
+        let with_part = [&package(&key)[..], &good].concat();
+        let answer = deliver(plain.address, &with_part).await;
+        assert_eq!(answer.status, 422);
+        assert!(answer.text().starts_with("wrong_secrets: "));
+        assert!(guard.taken.try_recv().is_err());
+    }
+
+    /// Wiązanie wskazuje inny najem: klucze znikają z `serve` i z łącznika, a następne wracają dopiero
+    /// z dostawą, gdy wiązanie znów wskazuje ten.
+    #[tokio::test]
+    async fn an_unbound_service_loses_the_keys_of_its_connector() {
+        let cell = Connected::start().await;
+        let (held, _task) = cell.connector();
+        let lease = lease().to_string();
+        let start = now() - 600;
+        // Strażnik przechodzi w `unbound` zaraz po dostawie, którą wziął.
+        let accepted = Outcome::Accepted { held: [1; 32] };
+        let states = [GuardStage::Serving, GuardStage::Unbound];
+        let _guard = cell.guard(&states, accepted.clone()).await;
+        assert_eq!(
+            cell.deliver(start, &secret(&lease, start)).await.status,
+            200
+        );
+        cell.becomes(awaiting()).await;
+        assert!(matches!(held.now(), Keys::Awaiting), "{held:?}");
+
+        // Dostawa w tym stanie też ich nie daje.
+        let next = start + 60;
+        let _guard = cell.guard(&[GuardStage::Unbound], accepted.clone()).await;
+        assert_eq!(cell.deliver(next, &secret(&lease, next)).await.status, 200);
+        cell.becomes(awaiting()).await;
+
+        let _guard = cell.guard(&[GuardStage::Serving], accepted).await;
+        assert_eq!(cell.info().await, awaiting());
+        let last = next + 60;
+        assert_eq!(cell.deliver(last, &secret(&lease, last)).await.status, 200);
+        cell.becomes(holds(last)).await;
+        assert!(matches!(held.now(), Keys::Held(_)), "{held:?}");
+    }
 }
 
 /// Oba kontenery komórki jako procesy: nadzorca komórki i nadzorca strażnika, każdy ze swoim
@@ -2774,6 +3136,99 @@ mod supervised {
             "the cell is not ready: the guard holds no state key",
         )
         .await;
+    }
+
+    /// Kontener łącznika: program dostaje odmowę z powodem, zanim łącznik ma klucze, i z nimi; restart
+    /// samego dziecka łącznika nie wymaga niczego od komórki ani od programu poza nowym połączeniem.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_container_of_the_connector_takes_calls_and_keys() {
+        use aura_connector::held::{Held, system_clock};
+        use aura_connector::link::Feed;
+        use aura_connector::part::{Owner, Part};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name);
+        let user = rustix::process::getuid().as_raw();
+        let set = |name: &str, value: String| (format!("AURA_CELL_{name}"), value);
+        let mut container = Container::start(
+            &["connector"],
+            &[
+                set("KEYS_SOCKET", path("keys.sock").display().to_string()),
+                set(
+                    "CONNECTOR_SOCKET",
+                    path("connector.sock").display().to_string(),
+                ),
+                set("PROGRAM_USER", user.to_string()),
+            ],
+        );
+        container.wait("taking the calls of the program", 1).await;
+        let refusal = async || {
+            let mut stream = tokio::net::UnixStream::connect(path("connector.sock")).await?;
+            let call = "POST /aura.xs3.v1.Bucket/GetObject HTTP/1.1\r\nHost: aura-connector\r\nContent-Type: application/proto\r\nContent-Length: 0\r\nAura-Connection: closed\r\nConnection: close\r\n\r\n";
+            stream.write_all(call.as_bytes()).await?;
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await?;
+            io::Result::Ok(answer)
+        };
+        let answer = refusal().await.unwrap();
+        assert!(
+            answer.contains("aura-connect-refusal: not_ready"),
+            "{answer}"
+        );
+
+        // Strona komórki wstaje później niż łącznik.
+        let start = super::connected::now();
+        let lease = lease().to_string();
+        let owner = Owner {
+            installation: "aura-test".to_owned(),
+            chain_id: "mirrorboards-test".to_owned(),
+            service: SERVICE.to_owned(),
+            lease: lease.clone(),
+        };
+        let secret = super::connected::secret(&lease, start);
+        let list = super::connected::list().encode();
+        let held = Arc::new(Held::new(system_clock()));
+        held.keep(Part::new(&secret, &list, start, owner).unwrap())
+            .unwrap();
+        let feed = Arc::new(Feed::new(held));
+        let listener = aura_connector::socket::listen(&path("keys.sock")).unwrap();
+        let mut told = feed.told();
+        let served = Arc::clone(&feed);
+        tokio::spawn(async move { served.serve(&listener, user).await });
+
+        for child in 1..=2 {
+            let took = told.wait_for(|told| told.issued_at == Some(start));
+            tokio::time::timeout(HUNG, took)
+                .await
+                .expect("the connector takes its keys")
+                .unwrap();
+            let answer = refusal().await.unwrap();
+            assert!(
+                answer.contains("aura-connect-refusal: withheld"),
+                "{answer}"
+            );
+            assert!(answer.contains("the resource: role"), "{answer}");
+            if child == 1 {
+                signal(container.child(1).await, Signal::KILL);
+                let gone = told.wait_for(|told| !told.connected);
+                tokio::time::timeout(HUNG, gone)
+                    .await
+                    .expect("the end of the link")
+                    .unwrap();
+                container.wait("taking the calls of the program", 2).await;
+            }
+        }
+
+        // Zatrzymanie kontenera kończy i nadzorcę, i dziecko.
+        let child = container.child(2).await;
+        signal(container.supervisor(), Signal::TERM);
+        let (status, log) = container.ended(HUNG);
+        assert!(status.success(), "{log}");
+        assert!(!alive(child));
+        assert!(
+            !log.contains("signing_key") && !log.contains("9, 9, 9"),
+            "{log}"
+        );
     }
 }
 

@@ -119,6 +119,7 @@ name = "aura-cell"
 version = "0.1.0"
 dependencies = [
  "aura-chain-sdk",
+ "aura-connector",
  "aura-guard",
  "base64 0.22.1",
  "bech32",
@@ -130,6 +131,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "k256",
  "korea",
  "libc",
  "mirrorboards-chain-sdk",
@@ -186,6 +188,26 @@ dependencies = [
  "thiserror",
  "tokio",
  "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "aura-connector"
+version = "0.1.0"
+dependencies = [
+ "aura-chain-sdk",
+ "buffa",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "k256",
+ "mirrorboards-chain-sdk",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
  "zeroize",
 ]
 

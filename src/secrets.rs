@@ -1,5 +1,5 @@
 //! Sekrety po stronie `serve`: klucz HPKE oferty i otwarcie pakietu (FW-183: klucz i pakiet są
-//! poza strażnikiem, strażnik dostaje tylko klucz stanu).
+//! poza strażnikiem, strażnik dostaje tylko klucz stanu, a łącznik tylko swoją część).
 //!
 //! Klucz oferty należy do jednej generacji łącza ze strażnikiem: powstaje dopiero przy łączu tej
 //! generacji, a ginie, gdy łącze się kończy albo przychodzi nowe ([`Offers::forget`]). Pakiet
@@ -24,7 +24,7 @@ use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::cell::report_data::{Service, ServiceError};
 use aura_chain_sdk::checkpoint;
 use aura_chain_sdk::secrets::{
-    self, HpkeSecret, OpenError, Refused, SenderKey, SystemRandom, open_in_cell,
+    self, CellSecrets, HpkeSecret, OpenError, Refused, SenderKey, SystemRandom, open_in_cell,
 };
 use aura_guard::config::Config;
 use aura_guard::life::Addressee;
@@ -89,6 +89,8 @@ pub struct Opened {
     pub issued_at: u64,
     /// Najmniejsza wysokość aury z pakietu.
     pub min_height: u64,
+    /// Sekret łącznika, gdy komórka go ma (FW-338).
+    pub connector: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl fmt::Debug for Opened {
@@ -98,6 +100,7 @@ impl fmt::Debug for Opened {
             .field("issued_at", &self.issued_at)
             .field("min_height", &self.min_height)
             .field("checkpoint", &self.checkpoint)
+            .field("connector", &self.connector.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -124,7 +127,7 @@ pub enum Package {
     Decrypt,
     /// Treść to nie sekrety.
     Content,
-    /// Sekrety to nie klucz stanu i punkt kontrolny.
+    /// Sekrety to nie te, które bierze ta komórka: klucz stanu, punkt kontrolny i, gdy ma łącznik, jego część.
     WrongSecrets,
 }
 
@@ -208,8 +211,11 @@ pub trait Opener: Send + Sync + fmt::Debug {
 
 /// Klucze ofert komórki: pary HPKE z losowości systemu, które otwierają pakiet funkcją
 /// [`open_in_cell`] SDK aury.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CellOpener;
+#[derive(Debug, Clone, Copy)]
+pub struct CellOpener {
+    /// Czy komórka ma łącznik: pakiet niesie wtedy także jego sekret, a inaczej go nie niesie.
+    pub connector: bool,
+}
 
 impl Opener for CellOpener {
     fn generate(&self) -> Box<dyn OfferKey> {
@@ -217,6 +223,7 @@ impl Opener for CellOpener {
         Box::new(CellKey {
             public: *secret.public(),
             secret: Mutex::new(Some(secret)),
+            connector: self.connector,
         })
     }
 }
@@ -226,6 +233,7 @@ impl Opener for CellOpener {
 pub struct CellKey {
     public: [u8; 32],
     secret: Mutex<Option<HpkeSecret>>,
+    connector: bool,
 }
 
 impl fmt::Debug for CellKey {
@@ -257,14 +265,15 @@ impl OfferKey for CellKey {
         };
         match open_in_cell(package, &for_cell, secret) {
             Ok(delivered) => {
-                let key = delivered
-                    .for_guard()
+                let CellSecrets { guard, connector } = delivered
+                    .for_cell(self.connector)
                     .map_err(|_| OpenRefusal::Spent(Package::WrongSecrets))?;
                 Ok(Opened {
-                    key: key.key,
-                    checkpoint: key.checkpoint,
-                    issued_at: key.terms.issued_at,
-                    min_height: key.terms.min_height,
+                    key: guard.key,
+                    checkpoint: guard.checkpoint,
+                    issued_at: guard.terms.issued_at,
+                    min_height: guard.terms.min_height,
+                    connector,
                 })
             }
             Err(Refused { error, hpke }) => {
@@ -488,6 +497,7 @@ pub(crate) mod tests {
                 checkpoint: fresh(),
                 issued_at: u64::from_be_bytes(package[64..72].try_into().unwrap()),
                 min_height: u64::from_be_bytes(package[72..80].try_into().unwrap()),
+                connector: None,
             })
         }
     }
@@ -710,7 +720,8 @@ pub(crate) mod tests {
                 key: Box::new(Zeroizing::new([0x5e; 32])),
                 checkpoint: fresh(),
                 issued_at: 1,
-                min_height: 2
+                min_height: 2,
+                connector: Some(Zeroizing::new(vec![0x5e; 32])),
             }
         );
         assert!(!shown.contains("94"), "{shown}");
@@ -812,7 +823,7 @@ pub(crate) mod tests {
     /// Klucz komórki otwiera prawdziwy pakiet z SDK raz i podaje jego klucz stanu i warunki.
     #[test]
     fn a_cell_key_opens_a_real_package_once() {
-        let offers = Offers::new(Arc::new(CellOpener));
+        let offers = Offers::new(Arc::new(CellOpener { connector: false }));
         let now = Instant::now();
         let (public, _) = offers.for_quote(1, now).unwrap();
         let secrets: &[(&str, &[u8])] = &[
@@ -842,7 +853,7 @@ pub(crate) mod tests {
     /// zużywają, więc pakiet właściwy otwiera się potem tym samym kluczem.
     #[test]
     fn a_refused_real_package_keeps_the_cell_key() {
-        let offers = Offers::new(Arc::new(CellOpener));
+        let offers = Offers::new(Arc::new(CellOpener { connector: false }));
         let now = Instant::now();
         let (public, _) = offers.for_quote(1, now).unwrap();
         let point = fresh().encode();
@@ -880,7 +891,7 @@ pub(crate) mod tests {
     /// klucza, bez względu na to, która oferta jest nowsza.
     #[test]
     fn a_package_for_another_guard_is_refused_as_such_with_two_offers() {
-        let offers = Offers::new(Arc::new(CellOpener));
+        let offers = Offers::new(Arc::new(CellOpener { connector: false }));
         let start = Instant::now();
         let (older, _) = offers.for_quote(1, start).unwrap();
         let late = start + OFFER_LIFETIME - OFFER_MARGIN + Duration::from_secs(1);
@@ -912,7 +923,7 @@ pub(crate) mod tests {
     /// zapominają, a następny raport dostaje nowy.
     #[test]
     fn a_real_package_with_other_secrets_spends_the_cell_key() {
-        let offers = Offers::new(Arc::new(CellOpener));
+        let offers = Offers::new(Arc::new(CellOpener { connector: false }));
         let now = Instant::now();
         let (public, _) = offers.for_quote(1, now).unwrap();
         // Sam klucz stanu, bez punktu kontrolnego, też nie wystarcza.
@@ -938,10 +949,41 @@ pub(crate) mod tests {
         assert_ne!(next, public);
     }
 
+    /// Sekret łącznika bierze tylko komórka z łącznikiem i tylko razem z nim otwiera pakiet (FW-338).
+    #[test]
+    fn a_cell_takes_the_keys_of_a_connector_only_when_it_has_one() {
+        let point = fresh().encode();
+        let two: &[(&str, &[u8])] = &[(STATE_KEY_SECRET, &[0x5e; 32]), (CHECKPOINT_SECRET, &point)];
+        let three = &[two, &[("connector", &[0x5f; 40])]].concat();
+        for (connector, secrets, opens) in [
+            (false, two, true),
+            (false, &three[..], false),
+            (true, two, false),
+            (true, &three[..], true),
+        ] {
+            let offers = Offers::new(Arc::new(CellOpener { connector }));
+            let now = Instant::now();
+            let (public, _) = offers.for_quote(1, now).unwrap();
+            let package = sealed(public, &echo(), secrets);
+            let opened = offers.open(1, &package, &cell_recipient(), now);
+            if opens {
+                let (opened, _) = opened.unwrap();
+                let part = opened.connector.map(|part| part.to_vec());
+                assert_eq!(part, connector.then(|| vec![0x5f; 40]));
+                assert_eq!(**opened.key, [0x5e; 32]);
+            } else {
+                assert_eq!(
+                    opened.unwrap_err(),
+                    OpenRefusal::Spent(Package::WrongSecrets)
+                );
+            }
+        }
+    }
+
     /// `Debug` klucza komórki pokazuje sam klucz publiczny.
     #[test]
     fn a_cell_key_shows_only_its_public_key() {
-        let key = CellOpener.generate();
+        let key = CellOpener { connector: true }.generate();
         let shown = format!("{key:?}");
         assert!(shown.starts_with("CellKey { public: "), "{shown}");
         assert!(!shown.contains("secret"), "{shown}");
