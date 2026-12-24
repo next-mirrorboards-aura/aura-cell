@@ -60,6 +60,9 @@ mod cell {
             .with_writer(std::io::stderr)
             .with_ansi(false)
             .with_target(false)
+            // Wpis, którego nie da się sformatować albo zapisać, przepada bez śladu. Domyślnie biblioteka
+            // zgłasza to przez `eprintln!`, a on przerywa proces, gdy standardowy błąd nie przyjmuje zapisu.
+            .log_internal_errors(false)
             .init();
 
         let arguments: Vec<String> = std::env::args().skip(1).collect();
