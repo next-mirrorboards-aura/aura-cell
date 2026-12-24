@@ -224,9 +224,11 @@ dependencies = [
 name = "aura-policy"
 version = "0.1.0"
 dependencies = [
+ "aura-chain-sdk",
  "buffa",
  "korea-build",
  "serde",
+ "sha2 0.10.9",
  "thiserror",
 ]
 
