@@ -2082,6 +2082,10 @@ mod connected {
 
     /// Sekret łącznika komórki z najmem `lease` w dostawie z chwili `issued_at`.
     pub(super) fn secret(lease: &str, issued_at: u64) -> Vec<u8> {
+        secret_until(lease, issued_at, issued_at + KEYS_FOR)
+    }
+
+    fn secret_until(lease: &str, issued_at: u64, expires_at: u64) -> Vec<u8> {
         let key = k256::ecdsa::SigningKey::from_slice(&SERVICE_KEY).unwrap();
         let content = DelegationContent {
             chain_id: "mirrorboards-test".to_owned(),
@@ -2108,7 +2112,7 @@ mod connected {
                 resource: 15,
                 ..Default::default()
             }],
-            expires_at: issued_at + KEYS_FOR,
+            expires_at,
             ..Default::default()
         }
         .encode_to_vec()
@@ -2353,8 +2357,9 @@ mod connected {
         assert_eq!(cell.deliver(start, &good).await.status, 200);
         assert!(guard.taken.recv_timeout(Duration::from_secs(5)).is_ok());
 
-        // Komórka bez łącznika odmawia pakietu z jego częścią.
+        // Komórka bez łącznika odmawia pakietu z jego częścią, a sonda łącznika nigdy w niej nie przechodzi.
         let plain = Running::for_secrets().await;
+        assert_eq!(ask(plain.probe, CONNECTED_PATH).await.0, Some(503));
         let accepted = || Some(Outcome::Accepted { held: [1; 32] });
         let states = vec![ready(GuardStage::AwaitingSecrets)];
         let guard = link_guard(&plain, 1, states, move |_| accepted()).await;
@@ -2365,6 +2370,23 @@ mod connected {
         assert_eq!(answer.status, 422);
         assert!(answer.text().starts_with("wrong_secrets: "));
         assert!(guard.taken.try_recv().is_err());
+    }
+
+    /// Po terminie `serve` zabiera klucze także łącznikowi, a nie tylko mówi, że minął.
+    #[tokio::test]
+    async fn expired_keys_leave_the_connector() {
+        let cell = Connected::start().await;
+        let accepted = Outcome::Accepted { held: [1; 32] };
+        let _guard = cell.guard(&[GuardStage::AwaitingSecrets], accepted).await;
+        let (held, _task) = cell.connector();
+        let start = now();
+        let short = secret_until(&lease().to_string(), start, start + 3);
+        assert_eq!(cell.deliver(start, &short).await.status, 200);
+        cell.becomes(json!({ "state": "held", "issued_at": start, "expires_at": start + 3 }))
+            .await;
+        cell.becomes(json!({ "state": "expired", "issued_at": null, "expires_at": null }))
+            .await;
+        assert!(matches!(held.now(), Keys::Awaiting), "{held:?}");
     }
 
     /// Wiązanie wskazuje inny najem: klucze znikają z `serve` i z łącznika, a następne wracają dopiero
