@@ -72,6 +72,7 @@ tendermint-proto = { version = "0.41", default-features = false }
 tendermint-testgen = "0.41"
 ed25519-consensus = { version = "2", default-features = false }
 ciborium = "0.2.2"
+hkdf = "0.12"
 hmac = "0.12"
 subtle = "2.6"
 zeroize = "1.8"
