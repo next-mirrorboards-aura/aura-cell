@@ -30,19 +30,23 @@ na sprawdzenie na sprzęcie (open.typ w aura-spec).
 Kontener strażnika działa jako osobny użytkownik 64792, bez roota i bez capabilities, z własnym
 limitem pamięci i procesora. Nie potrzebuje configfs ani żadnych uprawnień.
 
-## Dwa kontenery
+## Kontenery
 
-Obraz jest jeden, a kontenery w podzie dwa, oba natywne sidecary:
+Obraz jest jeden, a kontenery w podzie dwa, przy usłudze z listą połączeń trzy, wszystkie jako natywne
+sidecary:
 - kontener komórki (`aura-cell`) daje raport, przyjmuje sekrety, odpowiada sondom kubeleta i trzyma
   porty;
-- kontener strażnika (`aura-cell guard`) przyjmuje wywołania usługi.
+- kontener strażnika (`aura-cell guard`) przyjmuje wywołania usługi;
+- kontener łącznika (`aura-cell connector`, użytkownik 64791) przyjmuje wywołania programu do innych usług. Stoi
+  tylko w komórce usługi z niepustą listą połączeń (niżej, „Łącznik”).
 
 Osobny kontener znaczy: brak pamięci albo awaria w strażniku, którego wejście jest publiczne, nie
 zabiera raportu ani trzymanych portów, a kod strażnika nie działa jako root i nie widzi klucza
 oferty ani klucza TLS komórki. Kubelet uruchamia je po kolei: komórkę, po jej sondzie startu
-strażnika, po jego sondzie startu program najemcy.
+strażnika, po jego sondzie startu łącznik, gdy jest, a na końcu program najemcy.
 
-Oba kontenery dostają od operatora tę samą konfigurację strażnika i czytają ją tą samą funkcją.
+Kontener komórki i kontener strażnika dostają od operatora tę samą konfigurację strażnika i czytają ją tą samą
+funkcją.
 Strażnik na niej działa, a `serve` bierze z niej adresata sekretów i podaje klucz stanu tylko
 strażnikowi, który mówi dokładnie to samo (najem, usługa, epoka, skrót konfiguracji, nadawca).
 
@@ -53,6 +57,8 @@ strażnikowi, który mówi dokładnie to samo (najem, usługa, epoka, skrót kon
 | `AURA_CELL_LEASE` | najem komórki, `owner/dseq/gseq/oseq/provider` (wymagany, niżej) |
 | `AURA_CELL_MANIFEST_SERVICE` | usługa manifestu poda (wymagana); strażnik porównuje ją z wiązaniem usługi |
 | `AURA_CELL_GUARD_MEMORY` | limit pamięci kontenera strażnika w bajtach (wymagany); strażnik liczy z niego swoje granice |
+| `AURA_CELL_NODE` | adres węzła poda (wymagany, tylko w kontenerze komórki); jeden z trzech celów, którymi komórka sprawdza, że sieć poda jest zamknięta |
+| `AURA_CONNECTOR_LIST` | lista połączeń usługi z jej koperty; z nią komórka ma łącznik, pusta lista to błąd startu |
 | `AURA_CELL_DEV=1` | raport dev bez TEE: `DEV\0` i 64 bajty `report_data` (klasa `aura-dev-runc` localnetu) |
 | `AURA_CELL_MOUNT_CONFIGFS=1` | montaż configfs, gdy go nie ma (tylko z `CAP_SYS_ADMIN` od operatora) |
 
@@ -209,8 +215,9 @@ kontener restartuje kubelet i okno zostaje jak bez nadzorcy, ale nadzorca nie pr
 wejścia z sieci.
 
 Ustawienia tylko dla buildu testów (`debug_assertions`): `AURA_CELL_PORT`, `AURA_CELL_GUARD_PORT`,
-`AURA_CELL_PROBE_PORT`, `AURA_CELL_SOCKET`, `AURA_CELL_GUARD_USER` i `AURA_CELL_POD_PROBES=1`
-(sonda z pętli zwrotnej). Mierzony obraz (`--release`) ma te wartości na stałe, więc ani operator,
+`AURA_CELL_PROBE_PORT`, `AURA_CELL_SOCKET`, `AURA_CELL_GUARD_USER`, `AURA_CELL_KEYS_SOCKET`,
+`AURA_CELL_CONNECTOR_USER`, `AURA_CELL_CONNECTOR_SOCKET`, `AURA_CELL_PROGRAM_USER`, `AURA_CELL_RESOLVER`
+i `AURA_CELL_POD_PROBES=1` (sonda z pętli zwrotnej). Mierzony obraz (`--release`) ma te wartości na stałe, więc ani operator,
 ani provider nie przesunie portu, który potem zająłby najemca, ani nie wskaże innego użytkownika
 jako strażnika. Port `0` to port od systemu, zgłoszony w dzienniku; `serve` przy `0` odmawia, bo
 port zna tylko nadzorca.
@@ -230,6 +237,20 @@ Połączenie jest jedno naraz; każde to następna generacja łącza. Śmierć j
 koniec łącza u drugiej. Strażnik przestaje wtedy przyjmować na porcie i zamyka go (najpóźniej po
 `shutdown_notice` swojego serwera, 1 s), zaczęte wywołania kończy i łączy się od nowa. Jego stan
 i klucz zostają: restart samego `serve` nie wymaga nowej dostawy.
+
+## Łącznik
+
+`aura-cell connector` to nadzorca łącznika, a jego dziecko `aura-cell connector serve` to łącznik (crate
+`aura-connector`, tam są jego odmowy i kształt wywołania). Wywołań jeszcze nie wysyła: wywołanie z listy
+kończy odmową `not_sending`.
+
+Klucze łącznika to trzeci sekret pakietu. `serve` sprawdza je z listą i najmem z własnej koperty, zanim
+cokolwiek poda strażnikowi, i trzyma w pamięci tylko te z ostatniej dostawy, na którą strażnik odpowiedział,
+że ją przyjął albo że klucz stanu już ma. Łącznik bierze je z gniazda `/run/aura-cell/keys.sock` (tylko użytkownik 64791), więc po restarcie dostaje
+te same. Klucze znikają po terminie, przy nowszej dostawie i gdy wiązanie usługi wskazuje inny najem.
+
+Program woła łącznik na `/run/aura-connector/connector.sock` (tylko użytkownik 64793). Pad łącznika nie
+przerywa wywołań usługi i nie zmienia gotowości komórki. Jego stan jest w `/info`: `awaiting`, `held` albo `expired`.
 
 ## Sonda
 
@@ -251,6 +272,8 @@ kubeleta. Odpowiada `serve`, zwykłym HTTP/1.1, w osobnym zadaniu z własnymi li
   uruchamia jego kontener dopiero po niej;
 - `GET /guarded` (sonda startu strażnika): 200 `ok`, gdy `serve` ma łącze ze strażnikiem, inaczej
   503 `the cell has no guard`. Program najemcy startuje dopiero po niej;
+- `GET /connected` (sonda startu łącznika): 200 `ok`, gdy łącznik wziął gniazdo kluczy, inaczej 503.
+  Bez kluczy też jest 200, bo na nie program nie czeka;
 - `GET /ready` (sonda gotowości): 200 `ok`, gdy strażnik tego najmu ma klucz stanu, a wiązanie
   usługi wskazuje tego strażnika, inaczej 503
   `the cell is not ready: <powód>` z zamkniętej listy (np. `the guard holds no state key`), bez
@@ -276,9 +299,9 @@ za brakiem endpointów. To, czy usługa obsługuje, mówi stan strażnika w `/in
 
 ## Obraz
 
-Obraz aura-cell każdy buduje sam do tego samego skrótu (FW-278): z tego repozytorium i czterech
+Obraz aura-cell każdy buduje sam do tego samego skrótu (FW-278): z tego repozytorium i pięciu
 publicznych repozytoriów workspace'u, po których komórka sięga zależnościami ścieżkowymi (korea,
-SDK aury, SDK łańcucha, strażnik; AF-Q278, droga b'). `image/sources` wymienia je z adresem
+SDK aury, SDK łańcucha, strażnik, łącznik; AF-Q278, droga b'). `image/sources` wymienia je z adresem
 i pełnym commitem, każde pod jego ścieżką w workspace'ie, a `image/workspace/Cargo.toml` to kopia
 korzenia Cargo workspace'u zawężona do nich (członkowie i zależności workspace'u, po które
 sięgają). Oba pliki pisze `heavy cell-sources --write` z mirror.lock, korzenia Cargo i metadanych
