@@ -37,10 +37,6 @@ pub const OFFER_LIFETIME: Duration = Duration::from_secs(300);
 /// Najmniej czasu, które raport daje nadawcy na pieczętowanie i dostawę.
 pub const OFFER_MARGIN: Duration = Duration::from_secs(60);
 
-/// Największy pakiet w `POST /secrets`: pakiet klucza stanu (jeden sekret 32 B) z nagłówkiem
-/// i podpisem ma kilkaset bajtów.
-pub const MAX_PACKAGE: usize = 4096;
-
 /// Odbiorca pakietu, którym jest ta komórka i jej strażnik.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipient {
@@ -415,7 +411,7 @@ pub(crate) mod tests {
 
     use super::*;
     use aura_chain_sdk::checkpoint::CHECKPOINT_SECRET;
-    use aura_chain_sdk::secrets::STATE_KEY_SECRET;
+    use aura_chain_sdk::secrets::{MOST_PACKAGE_BYTES, STATE_KEY_SECRET};
 
     /// Odmowy pakietu i strażnika to zbiór z kontraktu dostawy w SDK, a największy pakiet ten sam.
     #[test]
@@ -426,7 +422,7 @@ pub(crate) mod tests {
         );
         let contract: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(contract["most_package_bytes"], MAX_PACKAGE);
+        assert_eq!(contract["most_package_bytes"], MOST_PACKAGE_BYTES);
         let mut ours: Vec<&str> = Package::ALL.iter().map(|why| why.name()).collect();
         ours.extend(crate::link::RefusalCode::ALL.iter().map(|code| code.name()));
         ours.sort_unstable();

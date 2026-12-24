@@ -41,6 +41,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+use aura_chain_sdk::cell::guard_config::OWN_PREFIXES;
 use aura_guard::config::Config;
 use korea::envelope::Variables;
 use thiserror::Error;
@@ -168,9 +169,6 @@ fn port_of(
     }
 }
 
-/// Przedrostki kopert strażnika: te same, które obejmuje skrót jego jawnej konfiguracji (FW-306).
-pub const GUARD_PREFIXES: [&str; 3] = ["AURA_GUARD_", "KOREA_SERVER_", "KOREA_CALLER_"];
-
 /// Adres, pod którym strażnik słucha w podzie: ustawia go komórka, więc wchodzi do skrótu
 /// konfiguracji strażnika jako `[::]:<port strażnika>`.
 pub const GUARD_LISTEN: &str = "KOREA_SERVER_LISTEN";
@@ -179,17 +177,14 @@ fn named(name: &OsStr, test: impl Fn(&str) -> bool) -> bool {
     name.to_str().is_some_and(test)
 }
 
-/// Czy zmienna `name` należy do konfiguracji strażnika.
-fn of_the_guard(name: &str) -> bool {
-    name == "AURA_CELL_LEASE"
-        || name == "AURA_CELL_MANIFEST_SERVICE"
-        || name == "AURA_CELL_GUARD_MEMORY"
-        || GUARD_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+/// Czy zmienna `name` jest nasza ([`OWN_PREFIXES`]). Skrót konfiguracji strażnika widzi każdą taką:
+/// obejmuje ją, zna z powodem spoza skrótu albo odmawia, więc komórka żadnej sama nie pomija.
+fn ours(name: &str) -> bool {
+    OWN_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
-/// Środowisko dziecka ze środowiska nadzorcy `variables`: każda zmienna `AURA_CELL_*` i każda
-/// z przedrostkiem [`GUARD_PREFIXES`]; `ports` to porty związane przez nadzorcę, które zastępują
-/// jego własne ustawienia.
+/// Środowisko dziecka ze środowiska nadzorcy `variables`: każda nasza zmienna ([`OWN_PREFIXES`]);
+/// `ports` to porty związane przez nadzorcę, które zastępują jego własne ustawienia.
 pub fn environment(
     variables: impl IntoIterator<Item = (OsString, OsString)>,
     ports: &[(&str, u16)],
@@ -198,8 +193,7 @@ pub fn environment(
         .into_iter()
         .filter(|(name, _)| {
             named(name, |name| {
-                (name.starts_with("AURA_CELL_") || of_the_guard(name))
-                    && ports.iter().all(|(port, _)| name != *port)
+                ours(name) && ports.iter().all(|(port, _)| name != *port)
             })
         })
         .chain(
@@ -210,9 +204,8 @@ pub fn environment(
         .collect()
 }
 
-/// Zmienne konfiguracji strażnika ze środowiska procesu `variables`: koperty z przedrostkami
-/// [`GUARD_PREFIXES`], najem, usługa manifestu i limit pamięci strażnika, a na końcu
-/// [`GUARD_LISTEN`] na porcie `port`.
+/// Zmienne konfiguracji strażnika ze środowiska procesu `variables`: każda nasza ([`OWN_PREFIXES`]),
+/// a na końcu [`GUARD_LISTEN`] na porcie `port`.
 /// Operator, który sam ustawia [`GUARD_LISTEN`], to błąd: adres strażnika zna tylko komórka.
 pub fn guard_variables(
     variables: impl IntoIterator<Item = (OsString, OsString)>,
@@ -223,7 +216,7 @@ pub fn guard_variables(
         if named(&name, |name| name == GUARD_LISTEN) {
             return Err(ConfigError::SetByTheCell(GUARD_LISTEN));
         }
-        if named(&name, of_the_guard) {
+        if named(&name, ours) {
             taken.push((name, value));
         }
     }
@@ -383,6 +376,7 @@ mod tests {
             ("AURA_GUARD_UPSTREAM", "127.0.0.1:8091"),
             ("KOREA_SERVER_LOG", "info"),
             ("KOREA_CALLER_GUARD_TOKEN_FILE", "/run/token"),
+            ("AURA_CONNECTOR_LIST", "[]"),
             ("KOREA_OTHER", "x"),
             ("PATH", "/bin"),
             ("HOME", "/root"),
@@ -395,6 +389,8 @@ mod tests {
             ("AURA_GUARD_UPSTREAM", "127.0.0.1:8091"),
             ("KOREA_SERVER_LOG", "info"),
             ("KOREA_CALLER_GUARD_TOKEN_FILE", "/run/token"),
+            ("AURA_CONNECTOR_LIST", "[]"),
+            ("KOREA_OTHER", "x"),
         ];
 
         assert_eq!(
@@ -421,9 +417,12 @@ mod tests {
             pairs(
                 &[
                     &[
+                        ("AURA_CELL_DEV", "1"),
                         ("AURA_CELL_LEASE", "lease"),
                         ("AURA_CELL_MANIFEST_SERVICE", "echo"),
                         ("AURA_CELL_GUARD_MEMORY", "67108864"),
+                        ("AURA_CELL_PORT", "0"),
+                        ("AURA_CELL_PROBE_PORT", "0"),
                     ][..],
                     &guard,
                     &[("KOREA_SERVER_LISTEN", "[::]:791")],

@@ -9,7 +9,7 @@
 //!   oferty i nonce, a odpowiedź niesie jeszcze `"hpke_key"` (base64) i `"expires_in"` (sekundy
 //!   życia klucza). `bind_tls` i `secrets` razem to 400. Nieznane pola to 400. Odpowiedź nie niesie
 //!   najmu: klient bierze go z własnego zapytania albo z łańcucha.
-//! - `POST /secrets` z pakietem (`application/octet-stream`, najwyżej [`MAX_PACKAGE`] bajtów)
+//! - `POST /secrets` z pakietem (`application/octet-stream`, najwyżej [`MOST_PACKAGE_BYTES`] bajtów)
 //!   otwiera go kluczem oferty i podaje klucz stanu strażnikowi tej samej generacji łącza. 200
 //!   to `{"outcome": "accepted" | "already_held", "held": <base64 dowodu trzymania klucza>}`;
 //!   409 `key_held` i 422 pozostałe odmowy niosą tekst `<kod>: <szczegół>`.
@@ -69,6 +69,7 @@ use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
 use aura_chain_sdk::cell::report_data::{nonce_data, secrets_data};
+use aura_chain_sdk::secrets::MOST_PACKAGE_BYTES;
 use mirrorboards_chain_sdk::envelope::Suite;
 
 use crate::binding::{Binding, BindingError};
@@ -78,7 +79,7 @@ use crate::link::{Deliver, FrameId, Outcome, RefusalCode};
 use crate::rate::{Bucket, REPORT_BURST, REPORTS_PER_SECOND};
 use crate::ready::NotReady;
 use crate::report::Reporter;
-use crate::secrets::{MAX_PACKAGE, Recipient};
+use crate::secrets::Recipient;
 use crate::source::{MAX_CONNECTIONS_PER_SOURCE, PodAddresses, Rates, Share, Shares, Source};
 
 /// Wersja protokołu w `/info`: 6 od najmu w `report_data`; 5 to `report_data` ze znacznikiem
@@ -736,8 +737,8 @@ async fn secrets(
     }
     let package = match body(
         request,
-        MAX_PACKAGE,
-        "the package is larger than 4096 bytes",
+        MOST_PACKAGE_BYTES,
+        "the package is larger than 49152 bytes",
     )
     .await
     {

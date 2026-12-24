@@ -33,7 +33,7 @@ use aura_cell::server::{
 use aura_cell::source::PodAddresses;
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::cell::report_data::{SPKI_BYTES, Service, nonce_data, secrets_data, tls_data};
-use aura_chain_sdk::secrets::SenderKey;
+use aura_chain_sdk::secrets::{MOST_PACKAGE_BYTES, SenderKey};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
@@ -1891,10 +1891,10 @@ async fn a_package_has_one_type_and_a_size_limit() {
             "{content_type:?}"
         );
     }
-    let answer = deliver(cell.address, &vec![0x5e; 4097]).await;
+    let answer = deliver(cell.address, &vec![0x5e; MOST_PACKAGE_BYTES + 1]).await;
     assert_eq!(
         (answer.status, answer.text().as_str()),
-        (413, "the package is larger than 4096 bytes")
+        (413, "the package is larger than 49152 bytes")
     );
     let answer = deliver(cell.address, &[0x5e; 79]).await;
     assert_eq!((answer.status, answer.text().as_str()), (422, "no_offer"));

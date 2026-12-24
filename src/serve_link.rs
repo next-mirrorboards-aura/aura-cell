@@ -329,8 +329,12 @@ mod tests {
         stage.send_replace(Stage::Refusing {
             reason: "broken".to_owned(),
         });
-        tokio::task::yield_now().await;
-        assert_eq!(next(&second), ready(GuardStage::Refusing));
+        // Zmiana sprzed łącza bywa wypchnięta dopiero na nie: ten sam stan idzie wtedy drugi raz.
+        let mut state = next(&second);
+        if state == ready(GuardStage::Unbound) {
+            state = next(&second);
+        }
+        assert_eq!(state, ready(GuardStage::Refusing));
     }
 
     /// Dostawa z łącza trafia do życia strażnika z kluczem, warunkami i odbiorcą, a wynik wraca

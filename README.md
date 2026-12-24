@@ -70,7 +70,7 @@ którego nazwa jest skrótem tego najmu.
   (domena sekretów, FW-304) raport wiąże najem, usługę strażnika, zestaw HPKE, klucz oferty
   i nonce, a odpowiedź niesie jeszcze `"hpke_key"` i `"expires_in"` (sekundy życia klucza).
   `bind_tls` i `secrets` razem to 400. Nieznane pola to 400.
-- `POST /secrets` z pakietem sekretów (`application/octet-stream`, najwyżej 4096 bajtów) otwiera
+- `POST /secrets` z pakietem sekretów (`application/octet-stream`, najwyżej 48 KiB) otwiera
   go kluczem oferty i podaje klucz stanu i punkt kontrolny strażnikowi przez łącze. 200 to `{"outcome": "accepted" |
   "already_held", "held"}` z dowodem trzymania klucza; 409 `key_held` i 422 pozostałe odmowy
   (`<kod>: <szczegół>`); 503 to brak strażnika albo wynik nieznany.
@@ -193,9 +193,9 @@ do dziennika z licznikiem. Połączenie z przerwy czeka w kolejce gniazda na now
 i SIGINT nadzorca podaje dziecku, czeka najwyżej 10 s, potem je zabija i kończy się. Jako PID 1
 zbiera każde dziecko, które się skończy.
 
-Dziecko dostaje środowisko jawną listą, nic poza nią nie dziedziczy: każda zmienna `AURA_CELL_*`
-i każda z przedrostkiem `AURA_GUARD_`, `KOREA_SERVER_` albo `KOREA_CALLER_`, a w `serve` zamiast
-ustawień portów porty związane. `KOREA_SERVER_LISTEN=[::]:791` dokłada sobie sama komórka
+Dziecko dostaje środowisko jawną listą, nic poza nią nie dziedziczy: każda zmienna `AURA_*`
+i `KOREA_*`, a w `serve` zamiast ustawień portów porty związane. Każdą widzi skrót konfiguracji:
+obejmuje ją, ma na liście SDK z powodem albo kończy start błędem z jej nazwą. `KOREA_SERVER_LISTEN=[::]:791` dokłada sobie sama komórka
 (operator, który go poda, kończy start błędem), więc wchodzi do skrótu konfiguracji strażnika
 liczonego przez nadawcę.
 
