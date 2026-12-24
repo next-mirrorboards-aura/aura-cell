@@ -39,6 +39,7 @@ mod cell {
     use aura_cell::guard_link::GuardLink;
     use aura_cell::handover::{self, Port};
     use aura_cell::inbox::Inbox;
+    use aura_cell::network::Network;
     use aura_cell::report::{self, Reporter, System, TSM_REPORT, Tsm};
     use aura_cell::secrets::{CellOpener, Recipient};
     use aura_cell::serve_link::ServeLink;
@@ -252,12 +253,17 @@ mod cell {
             binding: Binding::generate()?,
             inbox: Arc::clone(&inbox),
             connector: connector.clone(),
+            network: Network::default(),
             pod: PodAddresses::read(Path::new("/proc"))?,
         });
         let limits = Limits {
             pod_probes: config::pod_probes(variable)?,
             ..Limits::CELL
         };
+        let resolver = config::resolver(variable);
+        let resolver = std::fs::read_to_string(&resolver)
+            .map_err(|error| format!("{}: {error}", resolver.display()))?;
+        let targets = config::network(variable, &resolver)?;
         let path = config::socket(variable);
         let user = config::guard_user(variable)?;
         let keys = config::keys_socket(variable);
@@ -270,6 +276,10 @@ mod cell {
             let address = listener.local_addr()?;
             tracing::info!(%address, platform = cell.reporter.platform().name(), "serving");
 
+            tokio::spawn({
+                let network = cell.network.clone();
+                async move { network.follow(targets).await }
+            });
             tokio::spawn(inbox.follow());
             if let Some(connector) = connector {
                 let listener = aura_connector::socket::listen(&keys)?;

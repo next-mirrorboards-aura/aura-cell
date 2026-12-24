@@ -236,7 +236,15 @@ i klucz zostają: restart samego `serve` nie wymaga nowej dostawy.
 Sondy kubeleta to `httpGet` na port sondy 792 na adresie poda (`status.podIP`), bez exec: start
 procesu sondy w kontenerze przez runc przy CPU `100m` i dławieniu cgroup nie mieścił się w limicie
 kubeleta. Odpowiada `serve`, zwykłym HTTP/1.1, w osobnym zadaniu z własnymi limitami:
-- `GET /started` (sonda startu komórki): zawsze 200 `ok`. Port sondy odpowiada dopiero, gdy `serve`
+- `GET /started` (sonda startu komórki): 200 `ok`, gdy polityka sieci poda już działa, inaczej 503
+  z powodem, np. `the network of the pod is still open: the cell reaches the kubelet of its node`
+  (to samo w dzienniku). Klaster zakłada politykę chwilę po starcie poda, a do tego czasu pod łączy
+  się z dowolnym adresem. Komórka próbuje więc naraz trzech adresów, do których pod komórki
+  z polityką nie dochodzi: serwera nazw klastra (`/etc/resolv.conf`), API klastra
+  (`KUBERNETES_SERVICE_HOST`) i kubeleta swojego węzła (`AURA_CELL_NODE`), przez TCP, i czeka na dwie
+  rundy z rzędu bez żadnej odpowiedzi. Jeden, który akurat nie działa, nie wygląda więc jak zamknięta
+  sieć, a jeden, który odpowiada, wstrzymuje start. Żaden kontener po niej (strażnik, łącznik, program) nie startuje w otwartej sieci.
+  To chroni przed kolejnością startu, nie przed providerem, do którego sieć należy. Port sondy odpowiada dopiero, gdy `serve`
   zbudował serwer TLS i jego pętla przyjmuje połączenia, więc `ok` dowodzi, że TLS `serve` wstał.
   Kolejka gniazda nadzorcy przyjmuje TCP także w przerwie dziecka, ale nikt na nim nie odpowiada,
   więc sonda kończy się limitem kubeleta, a nie sukcesem. Na strażnika nie czeka, bo kubelet

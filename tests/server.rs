@@ -23,6 +23,7 @@ use aura_cell::inbox::Inbox;
 use aura_cell::link::{
     self, Deliver, GuardStage, MAX_FRAME, Outcome, Ready, RefusalCode, ToGuard, ToServe,
 };
+use aura_cell::network::{Network, Place, Targets};
 use aura_cell::report::{Configfs, Reporter, Tsm};
 use aura_cell::secrets::{
     OFFER_LIFETIME, OfferKey, OpenRefusal, Opened, Opener, Package, Recipient,
@@ -53,6 +54,28 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
+
+/// Sieć poda, którą polityka już zamknęła.
+async fn closed_network() -> Network {
+    let network = Network::default();
+    network.follow(targets(no_answer())).await;
+    network
+}
+
+/// Adres, pod którym nikt nie słucha.
+fn no_answer() -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap()
+}
+
+/// Trzy adresy sprawdzenia polityki, z których odpowiada najwyżej kubelet `kubelet`.
+fn targets(kubelet: SocketAddr) -> Targets {
+    [
+        (Place::NameServer, no_answer()),
+        (Place::ClusterApi, no_answer()),
+        (Place::Kubelet, kubelet),
+    ]
+}
 
 /// Klient bez sprawdzania certyfikatu: zapisuje SPKI serwera, a podpis uzgodnienia sprawdza, więc
 /// serwer ma klucz prywatny do tego SPKI.
@@ -362,6 +385,7 @@ impl Running {
             binding: Binding::generate().unwrap(),
             inbox,
             connector,
+            network: closed_network().await,
             pod: PodAddresses::default(),
         });
         let (stop, stopped) = oneshot::channel::<()>();
@@ -1191,6 +1215,55 @@ async fn the_cell_refuses_a_port_the_tenant_took_first() {
     }
 }
 
+/// Dopóki pod dochodzi choć do jednego adresu, który polityka zamyka, sonda startu daje 503 i mówi, do
+/// którego, więc kubelet nie startuje żadnego następnego kontenera; potem 200, bez restartu komórki.
+#[tokio::test]
+async fn the_cell_starts_only_in_a_closed_network() {
+    let kubelet = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let targets = targets(kubelet.local_addr().unwrap());
+    let network = Network::default();
+    let probe = listen_probe(0).unwrap();
+    let address = SocketAddr::from(([127, 0, 0, 1], probe.local_addr().unwrap().port()));
+    let cell = Arc::new(Cell {
+        reporter: Reporter::Dev,
+        binding: Binding::generate().unwrap(),
+        inbox: Arc::new(Inbox::new(
+            Recipient::told(&ready(GuardStage::AwaitingSecrets)),
+            Arc::new(GuardLink::default()),
+            Arc::new(FakeOpener::default()),
+        )),
+        connector: None,
+        network: network.clone(),
+        pod: PodAddresses::default(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let served = tokio::spawn(serve(listener, probe, cell, TESTS, std::future::pending()));
+    assert_eq!(
+        ask(address, STARTED_PATH).await,
+        (
+            Some(503),
+            "the cell still checks whether the network of the pod is closed".to_owned()
+        )
+    );
+    let following = tokio::spawn(async move { network.follow(targets).await });
+    let open = "the network of the pod is still open: the cell reaches the kubelet of its node";
+    kubelet.accept().await.unwrap();
+    for _ in 0..4 {
+        kubelet.accept().await.unwrap();
+        assert_eq!(
+            ask(address, STARTED_PATH).await,
+            (Some(503), open.to_owned())
+        );
+    }
+    drop(kubelet);
+    following.await.unwrap();
+    assert_eq!(
+        ask(address, STARTED_PATH).await,
+        (Some(200), "ok".to_owned())
+    );
+    served.abort();
+}
+
 #[tokio::test]
 async fn the_cell_listens_on_ipv6_and_ipv4_at_once() {
     let listener = listen(0).unwrap();
@@ -1204,6 +1277,7 @@ async fn the_cell_listens_on_ipv6_and_ipv4_at_once() {
             Arc::new(FakeOpener::default()),
         )),
         connector: None,
+        network: Network::default(),
         pod: PodAddresses::default(),
     });
     let (stop, stopped) = oneshot::channel::<()>();
@@ -2493,6 +2567,9 @@ mod supervised {
         fn new(environment: &[(&str, &str)]) -> Pod {
             let volumes = GuardDirectories::new();
             let link = tempfile::tempdir().unwrap();
+            // Pod 127.0.0.2 nikt nie słucha, więc wszystkie trzy adresy odmawiają od razu: polityka już działa.
+            let resolver = link.path().join("resolv.conf");
+            std::fs::write(&resolver, "nameserver 127.0.0.2\n").unwrap();
             let mut variables = volumes.variables();
             variables.extend(
                 [
@@ -2506,6 +2583,10 @@ mod supervised {
                         "AURA_CELL_SOCKET",
                         link.path().join("cell.sock").to_str().unwrap().to_owned(),
                     ),
+                    ("KUBERNETES_SERVICE_HOST", "127.0.0.2".to_owned()),
+                    ("KUBERNETES_SERVICE_PORT", "443".to_owned()),
+                    ("AURA_CELL_NODE", "127.0.0.2".to_owned()),
+                    ("AURA_CELL_RESOLVER", resolver.to_str().unwrap().to_owned()),
                     (
                         "AURA_CELL_GUARD_USER",
                         rustix::process::geteuid().as_raw().to_string(),

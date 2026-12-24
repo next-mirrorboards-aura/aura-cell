@@ -20,9 +20,10 @@
 //!
 //! Sondom `httpGet` kubeleta `serve` odpowiada osobno, na porcie sondy, zwykłym HTTP/1.1 bez TLS
 //! ([`answer_probes`]):
-//! - `GET /started` ([`STARTED_PATH`]), sonda startu kontenera komórki: zawsze 200 `ok`; port
-//!   sondy odpowiada dopiero, gdy serwer TLS przyjmuje połączenia. Nie czeka na strażnika, bo
-//!   kubelet uruchamia jego kontener dopiero po niej;
+//! - `GET /started` ([`STARTED_PATH`]), sonda startu kontenera komórki: 200 `ok`, gdy sieć poda jest
+//!   zamknięta ([`crate::network`]), inaczej 503 z powodem ([`crate::network::NotClosed`]); port sondy odpowiada dopiero, gdy
+//!   serwer TLS przyjmuje połączenia. Nie czeka na strażnika, bo kubelet uruchamia jego kontener
+//!   dopiero po niej;
 //! - `GET /guarded` ([`GUARDED_PATH`]), sonda startu kontenera strażnika: 200 `ok`, gdy `serve` ma
 //!   łącze ze strażnikiem ([`crate::handover`]), inaczej 503 [`NOT_GUARDED`];
 //! - `GET /ready` ([`READY_PATH`]): 200 `ok`, gdy strażnik tego najmu ma klucz stanu (H1 przeglądu
@@ -78,6 +79,7 @@ use crate::connector::{self, Connector};
 use crate::guard_link::LinkFailure;
 use crate::inbox::{Inbox, Unavailable};
 use crate::link::{Deliver, FrameId, Outcome, RefusalCode};
+use crate::network::Network;
 use crate::rate::{Bucket, REPORT_BURST, REPORTS_PER_SECOND};
 use crate::ready::NotReady;
 use crate::report::Reporter;
@@ -284,6 +286,8 @@ pub struct Cell {
     pub inbox: Arc<Inbox>,
     /// Klucze łącznika, gdy komórka go ma.
     pub connector: Option<Arc<Connector>>,
+    /// Czy sieć poda jest już zamknięta: przed tym komórka nie mówi, że wystartowała.
+    pub network: Network,
     /// Adresy interfejsów poda: połączenie z nich to sam pod ([`Source`]).
     pub pod: PodAddresses,
 }
@@ -525,7 +529,14 @@ impl ProbeSeats {
 /// czyta. 200 [`PROBE_OK`], 503 ze zdaniem z listy, 404 albo 405; nigdy 3xx.
 fn probe_response<B>(cell: &Cell, request: &Request<B>) -> Response<Full<Bytes>> {
     match (request.uri().path(), request.method()) {
-        (STARTED_PATH, &Method::GET) => text(StatusCode::OK, PROBE_OK),
+        (STARTED_PATH, &Method::GET) => match cell.network.closed() {
+            Ok(()) => text(StatusCode::OK, PROBE_OK),
+            Err(why) => respond(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "text/plain; charset=utf-8",
+                Bytes::from(why.to_string()),
+            ),
+        },
         (GUARDED_PATH, &Method::GET) => match cell.inbox.link.state().borrow().is_some() {
             true => text(StatusCode::OK, PROBE_OK),
             false => text(StatusCode::SERVICE_UNAVAILABLE, NOT_GUARDED),

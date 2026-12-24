@@ -6,6 +6,7 @@
 //! - [`binding`]: klucz TLS tego uruchomienia i powiązanie raportu z nim;
 //! - [`server`]: `POST /quote`, `POST /secrets` i `GET /info` przez HTTPS i sondy kubeleta
 //!   (`GET /started`, `GET /ready`) przez HTTP na porcie sondy (tylko Linux);
+//! - [`network`]: czy polityka sieci poda już działa;
 //! - [`source`]: źródło połączenia, udziały połączeń i limit tempa na źródło;
 //! - [`rate`]: limit tempa raportów;
 //! - [`supervisor`]: nadzorca kontenera, w kontenerze komórki z portami komórki, strażnika i sondy,
@@ -36,6 +37,7 @@ pub mod handover;
 #[cfg(target_os = "linux")]
 pub mod inbox;
 pub mod link;
+pub mod network;
 pub mod rate;
 pub mod ready;
 pub mod report;
@@ -72,6 +74,9 @@ pub const GUARD_USER: u32 = 64792;
 /// Gniazdo w wolumenie wspólnym dla kontenera komórki i kontenera strażnika, którym strażnik
 /// bierze swój port ([`handover`]); katalog to `CellLinkPath` w SDK Go.
 pub const CELL_SOCKET: &str = "/run/aura-cell/cell.sock";
+
+/// Plik z serwerem nazw klastra, na którym komórka sprawdza, czy polityka sieci działa ([`network`]).
+pub const RESOLVER: &str = "/etc/resolv.conf";
 
 /// Użytkownik kontenera łącznika: jedyny, któremu `serve` podaje klucze łącznika ([`connector`]).
 pub const CONNECTOR_USER: u32 = 64791;

@@ -33,7 +33,12 @@
 //! - `AURA_CELL_KEYS_SOCKET`, `AURA_CELL_CONNECTOR_USER`: gniazdo kluczy łącznika i jego użytkownik,
 //!   domyślnie [`crate::KEYS_SOCKET`] i [`crate::CONNECTOR_USER`]; tylko w buildzie testów;
 //! - `AURA_CELL_CONNECTOR_SOCKET`, `AURA_CELL_PROGRAM_USER`: gniazdo wywołań programu i jego użytkownik,
-//!   domyślnie [`crate::CONNECTOR_SOCKET`] i [`crate::PROGRAM_USER`]; tylko w buildzie testów.
+//!   domyślnie [`crate::CONNECTOR_SOCKET`] i [`crate::PROGRAM_USER`]; tylko w buildzie testów;
+//! - `AURA_CELL_NODE`: adres węzła poda, tylko w kontenerze komórki. Z nim i z `KUBERNETES_SERVICE_HOST`
+//!   i `KUBERNETES_SERVICE_PORT` od kubeleta komórka sprawdza, czy polityka sieci poda już działa
+//!   ([`crate::network`]); wszystkie trzy są wymagane;
+//! - `AURA_CELL_RESOLVER`: plik z serwerem nazw, na którym komórka sprawdza politykę sieci, domyślnie
+//!   [`crate::RESOLVER`]; tylko w buildzie testów.
 //!
 //! Kontener komórki i kontener strażnika dostają od operatora tę samą konfigurację strażnika
 //! (koperty, najem i usługę manifestu), a każdy proces czyta ją tą samą funkcją
@@ -43,6 +48,7 @@
 //! Dziecko nadzorcy dostaje środowisko jawną listą ([`environment`]).
 
 use std::ffi::{OsStr, OsString};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use aura_chain_sdk::cell::connections::{CONNECTOR_LIST, Connections, ConnectionsError};
@@ -50,6 +56,8 @@ use aura_chain_sdk::cell::guard_config::OWN_PREFIXES;
 use aura_guard::config::Config;
 use korea::envelope::Variables;
 use thiserror::Error;
+
+use crate::network::{self, Place, Targets};
 
 /// Skąd komórka bierze raport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +94,10 @@ pub enum ConfigError {
         variable: &'static str,
         value: String,
     },
+    #[error(
+        "{0} names no address: the cell has nothing to check the network policy of its pod with"
+    )]
+    Unchecked(&'static str),
     #[error("AURA_CONNECTOR_LIST: {0}")]
     Connections(#[from] ConnectionsError),
 }
@@ -123,17 +135,57 @@ pub fn pod_probes(lookup: impl Fn(&str) -> Option<String>) -> Result<bool, Confi
 
 /// Gniazdo, którym strażnik bierze swój port.
 pub fn socket(lookup: impl Fn(&str) -> Option<String>) -> PathBuf {
-    socket_of(&lookup, "AURA_CELL_SOCKET", crate::CELL_SOCKET)
+    path_of(&lookup, "AURA_CELL_SOCKET", crate::CELL_SOCKET)
+}
+
+/// Adres API klastra, który kubelet daje każdemu kontenerowi.
+const CLUSTER_API: [&str; 2] = ["KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT"];
+
+/// Adresy, na których komórka sprawdza politykę sieci swojego poda ([`crate::network`]): `resolver` to
+/// tekst pliku [`resolver`].
+///
+/// # Errors
+///
+/// [`ConfigError::Unchecked`] z nazwą ustawienia, którego brakuje albo które nie jest adresem: komórka,
+/// która nie ma na czym sprawdzić polityki, nie startuje.
+pub fn network(
+    lookup: impl Fn(&str) -> Option<String>,
+    resolver: &str,
+) -> Result<Targets, ConfigError> {
+    fn read<T: std::str::FromStr>(
+        lookup: &impl Fn(&str) -> Option<String>,
+        variable: &'static str,
+    ) -> Result<T, ConfigError> {
+        let value = lookup(variable).and_then(|value| value.parse().ok());
+        value.ok_or(ConfigError::Unchecked(variable))
+    }
+    let [host, port] = CLUSTER_API;
+    let name_server = network::name_server(resolver).ok_or(ConfigError::Unchecked("nameserver"))?;
+    let api = SocketAddr::new(read(&lookup, host)?, read(&lookup, port)?);
+    let node = read(&lookup, "AURA_CELL_NODE")?;
+    Ok([
+        (
+            Place::NameServer,
+            SocketAddr::new(name_server, network::DNS),
+        ),
+        (Place::ClusterApi, api),
+        (Place::Kubelet, SocketAddr::new(node, network::KUBELET)),
+    ])
+}
+
+/// Plik z serwerem nazw poda ([`network`]).
+pub fn resolver(lookup: impl Fn(&str) -> Option<String>) -> PathBuf {
+    path_of(&lookup, "AURA_CELL_RESOLVER", crate::RESOLVER)
 }
 
 /// Gniazdo, z którego łącznik bierze klucze.
 pub fn keys_socket(lookup: impl Fn(&str) -> Option<String>) -> PathBuf {
-    socket_of(&lookup, "AURA_CELL_KEYS_SOCKET", crate::KEYS_SOCKET)
+    path_of(&lookup, "AURA_CELL_KEYS_SOCKET", crate::KEYS_SOCKET)
 }
 
 /// Gniazdo, na którym łącznik przyjmuje wywołania programu.
 pub fn connector_socket(lookup: impl Fn(&str) -> Option<String>) -> PathBuf {
-    socket_of(
+    path_of(
         &lookup,
         "AURA_CELL_CONNECTOR_SOCKET",
         crate::CONNECTOR_SOCKET,
@@ -155,9 +207,9 @@ pub fn program_user(lookup: impl Fn(&str) -> Option<String>) -> Result<u32, Conf
     user_of(&lookup, "AURA_CELL_PROGRAM_USER", crate::PROGRAM_USER)
 }
 
-/// Gniazdo ze zmiennej `variable` w buildzie testów; w buildzie wydania zawsze `default`.
+/// Ścieżka ze zmiennej `variable` w buildzie testów; w buildzie wydania zawsze `default`.
 #[cfg(not(debug_assertions))]
-fn socket_of(
+fn path_of(
     _lookup: &impl Fn(&str) -> Option<String>,
     _variable: &'static str,
     default: &str,
@@ -165,9 +217,9 @@ fn socket_of(
     default.into()
 }
 
-/// Gniazdo ze zmiennej `variable` w buildzie testów; w buildzie wydania zawsze `default`.
+/// Ścieżka ze zmiennej `variable` w buildzie testów; w buildzie wydania zawsze `default`.
 #[cfg(debug_assertions)]
-fn socket_of(
+fn path_of(
     lookup: &impl Fn(&str) -> Option<String>,
     variable: &'static str,
     default: &str,
@@ -256,7 +308,8 @@ fn ours(name: &str) -> bool {
     OWN_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
-/// Środowisko dziecka ze środowiska nadzorcy `variables`: każda nasza zmienna ([`OWN_PREFIXES`]);
+/// Środowisko dziecka ze środowiska nadzorcy `variables`: każda nasza zmienna ([`OWN_PREFIXES`]) i adres
+/// API klastra;
 /// `ports` to porty związane przez nadzorcę, które zastępują jego własne ustawienia.
 pub fn environment(
     variables: impl IntoIterator<Item = (OsString, OsString)>,
@@ -266,7 +319,8 @@ pub fn environment(
         .into_iter()
         .filter(|(name, _)| {
             named(name, |name| {
-                ours(name) && ports.iter().all(|(port, _)| name != *port)
+                (ours(name) || CLUSTER_API.contains(&name))
+                    && ports.iter().all(|(port, _)| name != *port)
             })
         })
         .chain(
@@ -360,6 +414,7 @@ mod tests {
             connector_socket(set),
             PathBuf::from(crate::CONNECTOR_SOCKET)
         );
+        assert_eq!(resolver(set), PathBuf::from(crate::RESOLVER));
         assert_eq!(guard_user(set), Ok(crate::GUARD_USER));
         assert_eq!(connector_user(set), Ok(crate::CONNECTOR_USER));
         assert_eq!(program_user(set), Ok(crate::PROGRAM_USER));
@@ -521,6 +576,55 @@ mod tests {
             guard_variables(supervisor, 791),
             Err(ConfigError::SetByTheCell("KOREA_SERVER_LISTEN"))
         );
+    }
+
+    /// Komórka bierze trzy adresy do sprawdzenia polityki, a bez któregokolwiek nie startuje.
+    #[test]
+    fn the_network_is_checked_at_three_addresses() {
+        let set = [
+            ("KUBERNETES_SERVICE_HOST", "10.96.0.1"),
+            ("KUBERNETES_SERVICE_PORT", "443"),
+            ("AURA_CELL_NODE", "fd00::2"),
+        ];
+        let but = |without: &str, name: &str| {
+            let found = set.iter().find(|(n, _)| *n == name && *n != without);
+            found.map(|(_, value)| (*value).to_owned())
+        };
+        let resolver = "nameserver 10.96.0.10\n";
+        assert_eq!(
+            network(|name| but("", name), resolver),
+            Ok([
+                (Place::NameServer, "10.96.0.10:53".parse().unwrap()),
+                (Place::ClusterApi, "10.96.0.1:443".parse().unwrap()),
+                (Place::Kubelet, "[fd00::2]:10250".parse().unwrap()),
+            ])
+        );
+        for (without, _) in set {
+            assert_eq!(
+                network(|name| but(without, name), resolver),
+                Err(ConfigError::Unchecked(without))
+            );
+            let empty = |name: &str| {
+                (name == without)
+                    .then(String::new)
+                    .or_else(|| but("", name))
+            };
+            assert_eq!(
+                network(empty, resolver),
+                Err(ConfigError::Unchecked(without))
+            );
+        }
+        assert_eq!(
+            network(|name| but("", name), "search a\n"),
+            Err(ConfigError::Unchecked("nameserver"))
+        );
+        // Dziecko dostaje adres API klastra od nadzorcy, choć zmienna nie jest nasza.
+        let api = pairs(&[
+            ("KUBERNETES_SERVICE_HOST", "h"),
+            ("KUBERNETES_SERVICE_PORT", "1"),
+        ]);
+        let more = pairs(&[("KUBERNETES_PORT", "tcp://h:1")]);
+        assert_eq!(environment([api.clone(), more].concat(), &[]), api);
     }
 
     /// W buildzie testów gniazda i użytkownicy przychodzą ze zmiennych, każdy ze swojej.
