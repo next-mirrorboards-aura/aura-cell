@@ -650,12 +650,20 @@ mod tests {
             ("guard_port", u64::from(crate::GUARD_PORT)),
             ("probe_port", u64::from(crate::PROBE_PORT)),
             ("guard_user", u64::from(crate::GUARD_USER)),
+            ("connector_user", u64::from(crate::CONNECTOR_USER)),
+            ("program_user", u64::from(crate::PROGRAM_USER)),
         ] {
             assert_eq!(file[name].as_u64(), Some(ours), "{name}");
         }
         assert_eq!(
             std::path::Path::new(crate::CELL_SOCKET).parent(),
             file["link_path"].as_str().map(std::path::Path::new)
+        );
+        assert_eq!(file["connector_keys_socket"], crate::KEYS_SOCKET);
+        assert_eq!(file["connector_socket"], crate::CONNECTOR_SOCKET);
+        assert_eq!(
+            file["connector"]["command"],
+            serde_json::json!(["/usr/local/bin/aura-cell", "connector"])
         );
         assert_eq!(
             file["cell"]["command"],
@@ -669,6 +677,7 @@ mod tests {
         for (name, ours) in [
             ("started", crate::server::STARTED_PATH),
             ("guarded", crate::server::GUARDED_PATH),
+            ("connected", crate::server::CONNECTED_PATH),
             ("ready", crate::server::READY_PATH),
         ] {
             assert_eq!(file[name].as_str(), Some(ours), "{name}");
