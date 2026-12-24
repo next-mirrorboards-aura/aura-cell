@@ -330,3 +330,39 @@ fn the_layer_has_a_binary_that_runs_but_is_not_read_and_needs_no_root_to_build()
         assert!(last == content, "the binary of {size} bytes changed");
     }
 }
+
+/// image/apart.env ma wszystko, czego komórka i strażnik chcą od operatora: czytają go te same
+/// funkcje co w obrazie, więc nowa wymagana zmienna psuje ten test, a nie dopiero próbę
+/// image/apart.sh na zbudowanym obrazie.
+#[test]
+fn the_two_containers_of_apart_have_a_full_configuration() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("image/apart.env");
+    let text = fs::read_to_string(file).unwrap();
+    let variables: Vec<(&str, &str)> = text
+        .lines()
+        .map(|line| line.split_once('=').unwrap())
+        .collect();
+    let guard = |without: &str| {
+        aura_cell::config::guard_config(
+            variables
+                .iter()
+                .filter(|(name, _)| *name != without)
+                .map(|(name, value)| (name.into(), value.into())),
+            aura_cell::GUARD_PORT,
+        )
+    };
+    guard("").unwrap();
+    let error = guard("AURA_CELL_GUARD_MEMORY").unwrap_err().to_string();
+    assert!(error.contains("AURA_CELL_GUARD_MEMORY"), "{error}");
+
+    aura_cell::config::network(
+        |name| {
+            variables
+                .iter()
+                .find(|(variable, _)| *variable == name)
+                .map(|(_, value)| (*value).to_owned())
+        },
+        "nameserver 127.0.0.11\n",
+    )
+    .unwrap();
+}
