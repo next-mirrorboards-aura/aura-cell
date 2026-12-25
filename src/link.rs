@@ -25,7 +25,7 @@
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::cell::report_data::Service;
 use aura_chain_sdk::checkpoint;
-use aura_chain_sdk::secrets::SenderKey;
+use aura_chain_sdk::sender_key::SenderKey;
 use thiserror::Error;
 use zeroize::Zeroizing;
 

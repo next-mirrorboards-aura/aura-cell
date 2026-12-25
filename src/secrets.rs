@@ -24,8 +24,9 @@ use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::cell::report_data::{Service, ServiceError};
 use aura_chain_sdk::checkpoint;
 use aura_chain_sdk::secrets::{
-    self, CellSecrets, HpkeSecret, OpenError, Refused, SenderKey, SystemRandom, open_in_cell,
+    self, CellSecrets, HpkeSecret, OpenError, Refused, SystemRandom, open_in_cell,
 };
+use aura_chain_sdk::sender_key::SenderKey;
 use aura_guard::config::Config;
 use aura_guard::life::Addressee;
 

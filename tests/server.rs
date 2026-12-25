@@ -35,7 +35,8 @@ use aura_cell::server::{
 use aura_cell::source::PodAddresses;
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::cell::report_data::{SPKI_BYTES, Service, nonce_data, secrets_data, tls_data};
-use aura_chain_sdk::secrets::{MOST_PACKAGE_BYTES, SenderKey};
+use aura_chain_sdk::secrets::MOST_PACKAGE_BYTES;
+use aura_chain_sdk::sender_key::SenderKey;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
