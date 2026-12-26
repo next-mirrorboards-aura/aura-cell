@@ -21,6 +21,8 @@ arm64) target=aarch64-unknown-linux-gnu ;;
 	exit 2
 	;;
 esac
+# Mówi binarce, że to budowa obrazu: z asercjami roboczymi się nie skompiluje (src/lib.rs).
+export AURA_CELL_IMAGE=1
 
 at=$(sh /cell/image/tree.sh /sources /cell /tmp/tree)
 cd "/tmp/tree/$at"

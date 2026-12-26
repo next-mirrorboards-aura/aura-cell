@@ -51,6 +51,10 @@ pub mod source;
 pub mod supervisor;
 pub mod token;
 
+/// Obraz jest zawsze budową wydania (`image/inside.sh` ustawia `AURA_CELL_IMAGE`). Z asercjami roboczymi się nie
+/// kompiluje: [`config`] czytałby wtedy ustawienia testów.
+const _: () = assert!(option_env!("AURA_CELL_IMAGE").is_none() || !cfg!(debug_assertions));
+
 /// Port komórki w podzie; ta sama stała co `CellPort` w SDK Go, którą operator wystawia
 /// i sprawdza.
 pub const PORT: u16 = 8790;

@@ -340,7 +340,8 @@ obrazu budowania dla platformy tego komputera, bo źródła od niej nie zależą
 Całość idzie w obrazie budowania przypiętym digestem w `image/builder`. Budowa ma `--network
 none`, a repozytorium, `sources/` i `vendor/` są w kontenerze tylko do odczytu. Wynik wraca jako
 tar na standardowe wyjście, więc wszystko poza `docker` dzieje się w przypiętym obrazie
-(`image/inside.sh`). Binarka jest statyczna (static-pie, glibc), więc obraz to jedna warstwa
+(`image/inside.sh`). To zawsze budowa `--release` z profilem z `Cargo.toml` tego repozytorium; z asercjami
+roboczymi (`debug_assertions`) obraz się nie kompiluje (`src/lib.rs`). Binarka jest statyczna (static-pie, glibc), więc obraz to jedna warstwa
 `usr/local/bin/aura-cell` bez bazy i bez kompresji (`image/layer.sh`), z `ENTRYPOINT` na binarkę.
 Binarkę w obrazie można uruchomić, ale nie odczytać (0111). Od bajtów obrazu
 nie zależy nic poza commitami komórki i jej źródeł oraz architekturą: ścieżki (`/tmp/tree`,
