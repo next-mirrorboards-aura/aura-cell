@@ -198,6 +198,7 @@ dependencies = [
  "aura-chain-sdk",
  "buffa",
  "bytes",
+ "connectrpc",
  "http",
  "http-body-util",
  "hyper",
