@@ -46,6 +46,7 @@ mod cell {
     use aura_cell::server::{self, Cell, Limits};
     use aura_cell::source::PodAddresses;
     use aura_cell::supervisor::{self, Child};
+    use aura_connector::calls::Calls;
     use aura_connector::held::Held;
     use aura_guard::life::Started;
     use aura_guard::local::{self, Neighbour};
@@ -427,18 +428,24 @@ mod cell {
         let program = config::program_user(variable)?;
         let calls = config::connector_socket(variable);
         let keys = config::keys_socket(variable);
+        let questions = config::ledger_socket(variable);
         let control = control_socket()?;
 
         runtime()?.block_on(async move {
             let listener = aura_connector::socket::listen(&calls)?;
             tracing::info!(at = %calls.display(), "taking the calls of the program");
             let held = Arc::new(Held::new(aura_connector::held::system_clock()));
+            let calls = Arc::new(Calls::new(
+                Arc::clone(&held),
+                aura_connector::route::Guard::at(&questions),
+                aura_connector::outgoing::system_network(),
+            ));
             let stopping = stopped(Receiver::new(control)?, |_| {
                 Err("a socket for the connector from its supervisor".into())
             });
             tokio::select! {
                 outcome = stopping => outcome,
-                never = aura_connector::calls::serve(&listener, program, Arc::clone(&held)) => match never {},
+                never = aura_connector::calls::serve(&listener, program, calls) => match never {},
                 never = aura_connector::link::follow(&keys, &held) => match never {},
                 never = held.expire() => match never {},
             }

@@ -242,8 +242,7 @@ i klucz zostają: restart samego `serve` nie wymaga nowej dostawy.
 ## Łącznik
 
 `aura-cell connector` to nadzorca łącznika, a jego dziecko `aura-cell connector serve` to łącznik (crate
-`aura-connector`, tam są jego odmowy i kształt wywołania). Wywołań jeszcze nie wysyła: wywołanie z listy
-kończy odmową `not_sending`.
+`aura-connector`, tam są jego odmowy, kształt wywołania i jego droga do usługi).
 
 Klucze łącznika to trzeci sekret pakietu. `serve` sprawdza je z listami i najmem z własnej koperty, zanim
 cokolwiek poda strażnikowi, i trzyma w pamięci tylko te z ostatniej dostawy, na którą strażnik odpowiedział,
