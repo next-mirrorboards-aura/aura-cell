@@ -2055,6 +2055,7 @@ mod connected {
 
     use aura_chain_sdk::cell::connections::{Connection, Connections};
     use aura_chain_sdk::cell::connector::KEYS_FOR;
+    use aura_chain_sdk::cell::places::Places;
     use aura_chain_sdk::proto::aura::cell::v1::ConnectorSecrets;
     use aura_chain_sdk::proto::aura::keys::v1::{Keyless, Withheld};
     use aura_connector::held::{Held, Keys, system_clock};
@@ -2065,6 +2066,7 @@ mod connected {
     };
 
     const SERVICE_KEY: [u8; 32] = [9; 32];
+    const PLACES: &str = "schowek=1.2.3.4:443";
 
     pub(super) fn list() -> Connections {
         let connection = |name: &str, resource| Connection {
@@ -2130,7 +2132,12 @@ mod connected {
     impl Connected {
         async fn start() -> Connected {
             let guard = RealGuard::new();
-            let connector = Arc::new(Connector::new(&guard.config, list(), system_clock()));
+            let connector = Arc::new(Connector::new(
+                &guard.config,
+                list(),
+                Some(Places::decode(PLACES, "aura-test").unwrap()),
+                system_clock(),
+            ));
             // Test dostarcza częściej, niż komórka bierze od jednego nadawcy.
             let limits = Limits {
                 pod_secrets: true,
@@ -2283,6 +2290,10 @@ mod connected {
         assert_eq!(part.owner.service, SERVICE);
         assert_eq!(part.owner.lease, lease);
         assert_eq!(part.connections.encode(), list().encode());
+        assert_eq!(
+            part.places.as_ref().map(Places::encode).as_deref(),
+            Some(PLACES)
+        );
         assert_eq!(part.keys.withheld(12), Some("role"));
 
         let answers = [
@@ -3367,7 +3378,7 @@ mod supervised {
         let secret = super::connected::secret(&lease, start);
         let list = super::connected::list().encode();
         let held = Arc::new(Held::new(system_clock()));
-        held.keep(Part::new(&secret, &list, start, owner).unwrap())
+        held.keep(Part::new(&secret, &list, None, start, owner).unwrap())
             .unwrap();
         let feed = Arc::new(Feed::new(held));
         let listener = aura_connector::socket::listen(&path("keys.sock")).unwrap();

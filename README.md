@@ -59,6 +59,7 @@ strażnikowi, który mówi dokładnie to samo (najem, usługa, epoka, skrót kon
 | `AURA_CELL_GUARD_MEMORY` | limit pamięci kontenera strażnika w bajtach (wymagany); strażnik liczy z niego swoje granice |
 | `AURA_CELL_NODE` | adres węzła poda (wymagany, tylko w kontenerze komórki); jeden z trzech celów, którymi komórka sprawdza, że sieć poda jest zamknięta |
 | `AURA_CONNECTOR_LIST` | lista połączeń usługi z jej koperty; z nią komórka ma łącznik, pusta lista to błąd startu |
+| `AURA_CONNECTOR_PLACES` | lista miejsc usług z tej samej koperty (`nazwa=IP:port`); tylko obok listy połączeń, `serve` podaje ją łącznikowi |
 | `AURA_CELL_DEV=1` | raport dev bez TEE: `DEV\0` i 64 bajty `report_data` (klasa `aura-dev-runc` localnetu) |
 | `AURA_CELL_MOUNT_CONFIGFS=1` | montaż configfs, gdy go nie ma (tylko z `CAP_SYS_ADMIN` od operatora) |
 
@@ -244,7 +245,7 @@ i klucz zostają: restart samego `serve` nie wymaga nowej dostawy.
 `aura-connector`, tam są jego odmowy i kształt wywołania). Wywołań jeszcze nie wysyła: wywołanie z listy
 kończy odmową `not_sending`.
 
-Klucze łącznika to trzeci sekret pakietu. `serve` sprawdza je z listą i najmem z własnej koperty, zanim
+Klucze łącznika to trzeci sekret pakietu. `serve` sprawdza je z listami i najmem z własnej koperty, zanim
 cokolwiek poda strażnikowi, i trzyma w pamięci tylko te z ostatniej dostawy, na którą strażnik odpowiedział,
 że ją przyjął albo że klucz stanu już ma. Łącznik bierze je z gniazda `/run/aura-cell/keys.sock` (tylko użytkownik 64791), więc po restarcie dostaje
 te same. Klucze znikają po terminie, przy nowszej dostawie i gdy wiązanie usługi wskazuje inny najem.

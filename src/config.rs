@@ -53,6 +53,7 @@ use std::path::PathBuf;
 
 use aura_chain_sdk::cell::connections::{CONNECTOR_LIST, Connections, ConnectionsError};
 use aura_chain_sdk::cell::guard_config::OWN_PREFIXES;
+use aura_chain_sdk::cell::places::{CONNECTOR_PLACES, Places, PlacesError};
 use aura_guard::config::Config;
 use korea::envelope::Variables;
 use thiserror::Error;
@@ -100,6 +101,8 @@ pub enum ConfigError {
     Unchecked(&'static str),
     #[error("AURA_CONNECTOR_LIST: {0}")]
     Connections(#[from] ConnectionsError),
+    #[error("AURA_CONNECTOR_PLACES: {0}")]
+    Places(#[from] PlacesError),
 }
 
 /// Czyta port komórki przez `lookup`; `0` to port od systemu.
@@ -263,6 +266,17 @@ pub fn connections(
         return Ok(None);
     };
     Ok(Some(Connections::decode(&text)?))
+}
+
+/// Lista miejsc z koperty ([`CONNECTOR_PLACES`]) w aurze `installation`; bez zmiennej `None`.
+pub fn places(
+    lookup: impl Fn(&str) -> Option<String>,
+    installation: &str,
+) -> Result<Option<Places>, ConfigError> {
+    let Some(text) = lookup(CONNECTOR_PLACES) else {
+        return Ok(None);
+    };
+    Ok(Some(Places::decode(&text, installation)?))
 }
 
 /// Port ze zmiennej `variable` w buildzie testów; w buildzie wydania zawsze `default`.
@@ -692,6 +706,28 @@ mod tests {
             assert!(
                 matches!(read(Some(bad)), Err(ConfigError::Connections(_))),
                 "{bad:?}"
+            );
+        }
+    }
+
+    /// Lista miejsc jest tylko dobra, w aurze tej komórki; pusta to błąd, a nie brak listy.
+    #[test]
+    fn the_places_are_those_of_the_aura_of_the_cell() {
+        let read = |list: Option<&str>, installation: &str| {
+            let list = list.map(str::to_owned);
+            places(
+                move |name| (name == "AURA_CONNECTOR_PLACES").then(|| list.clone())?,
+                installation,
+            )
+        };
+        assert!(read(None, "aura-localnet").unwrap().is_none());
+        let list = "schowek=10.0.0.7:7001";
+        let got = read(Some(list), "aura-localnet").unwrap().unwrap();
+        assert_eq!(got.encode(), list);
+        for (bad, installation) in [("", "aura-localnet"), (list, "aura-test")] {
+            assert!(
+                matches!(read(Some(bad), installation), Err(ConfigError::Places(_))),
+                "{bad:?} in {installation}"
             );
         }
     }

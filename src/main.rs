@@ -174,6 +174,7 @@ mod cell {
         let (guard, _) = config::guard_config(std::env::vars_os(), guard_port)?;
         Recipient::of(&guard)?;
         config::connections(variable)?;
+        config::places(variable, &guard.common.guard.installation)?;
         config::connector_user(variable)?;
 
         let serve = child(
@@ -231,9 +232,10 @@ mod cell {
         }
         let (guard, _) = config::guard_config(std::env::vars_os(), config::guard_port(variable)?)?;
         let recipient = Recipient::of(&guard)?;
+        let places = config::places(variable, &guard.common.guard.installation)?;
         let connector = config::connections(variable)?.map(|connections| {
             let clock = aura_connector::held::system_clock();
-            Arc::new(Connector::new(&guard, connections, clock))
+            Arc::new(Connector::new(&guard, connections, places, clock))
         });
         let control = control_socket()?;
         let Some(Control::Cell([listener, probe])) = control::receive(&control)? else {

@@ -2,7 +2,7 @@
 //! pakietu; `serve` trzyma je w pamięci i podaje kontenerowi łącznika przez gniazdo
 //! ([`aura_connector::link`]), więc łącznik po restarcie dostaje te same.
 //!
-//! Lista połączeń i to, czyja jest część, pochodzą z koperty tej komórki, a nie z pakietu ani od
+//! Listy połączeń i miejsc i to, czyja jest część, pochodzą z koperty tej komórki, a nie z pakietu ani od
 //! strażnika. Klucze znikają po terminie, przy nowszej dostawie i gdy strażnik mówi, że wiązanie usługi
 //! wskazuje inny najem ([`GuardStage::Unbound`]).
 
@@ -10,6 +10,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use aura_chain_sdk::cell::connections::Connections;
+use aura_chain_sdk::cell::places::Places;
 use aura_connector::held::{Clock, Held, Keys};
 use aura_connector::link::Feed;
 use aura_connector::part::{Owner, Part, PartError};
@@ -25,6 +26,7 @@ use crate::link::GuardStage;
 pub struct Connector {
     owner: Owner,
     connections: Connections,
+    places: Option<Places>,
     held: Arc<Held>,
     feed: Feed,
 }
@@ -41,8 +43,14 @@ pub struct Info {
 }
 
 impl Connector {
-    /// Łącznik usługi z konfiguracji strażnika `config` z listą `connections` z tej samej koperty.
-    pub fn new(config: &Config, connections: Connections, clock: Clock) -> Self {
+    /// Łącznik usługi z konfiguracji strażnika `config` z listami `connections` i `places` z tej samej
+    /// koperty.
+    pub fn new(
+        config: &Config,
+        connections: Connections,
+        places: Option<Places>,
+        clock: Clock,
+    ) -> Self {
         let guard = &config.common.guard;
         let held = Arc::new(Held::new(clock));
         Self {
@@ -53,16 +61,18 @@ impl Connector {
                 lease: config.lease.to_string(),
             },
             connections,
+            places,
             feed: Feed::new(Arc::clone(&held)),
             held,
         }
     }
 
-    /// Część z sekretu `secret` pakietu podpisanego w `issued_at`, sprawdzona z listą i z tą komórką.
+    /// Część z sekretu `secret` pakietu podpisanego w `issued_at`, sprawdzona z listami i z tą komórką.
     pub fn part(&self, secret: &[u8], issued_at: u64) -> Result<Part, PartError> {
         Part::new(
             secret,
             &self.connections.encode(),
+            self.places.as_ref().map(Places::encode).as_deref(),
             issued_at,
             self.owner.clone(),
         )
