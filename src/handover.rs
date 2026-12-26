@@ -1,9 +1,9 @@
-//! Przekazanie gniazda portu strażnika z kontenera komórki do kontenera strażnika (tylko Linux).
+//! Przekazanie gniazd strażnika z kontenera komórki do kontenera strażnika (tylko Linux).
 //!
 //! Port strażnika trzyma nadzorca komórki, a strażnik działa w osobnym kontenerze, jako osobny
-//! użytkownik i z osobnym limitem pamięci. Oba kontenery mają wspólny wolumen z jednym gniazdem
+//! użytkownik i z osobnym limitem pamięci. Oba kontenery mają wspólny wolumen z gniazdem
 //! `AF_UNIX`/`SOCK_SEQPACKET`: zakłada je `serve` ([`listen`], [`give`]), a łączy się z nim
-//! strażnik ([`take`], [`follow`]). Pierwszą wiadomością połączenia jest [`Control::Guard`]
+//! strażnik ([`take`], [`follow`]). Pierwszą wiadomością połączenia jest [`Control::Handover`]
 //! z gniazdem portu, a potem to samo połączenie jest łączem `serve` ↔ strażnik ([`crate::link`])
 //! do swojego końca. Koniec połączenia mówi każdej stronie, że drugiej już nie ma.
 //!
@@ -15,6 +15,12 @@
 //! Po końcu łącza strażnik zamyka swój deskryptor portu i łączy się od nowa: nadzorca komórki,
 //! który wstaje po restarcie swojego kontenera, inaczej nie związałby portu, który strażnik jeszcze
 //! trzyma.
+//!
+//! W komórce z łącznikiem ta sama wiadomość niesie gniazdo, na którym strażnik odpowiada łącznikowi, gdzie
+//! działają usługi ([`listen_for_questions`], `aura_guard::local`). Strażnik nie założy go sam, bo wolumen
+//! ma tylko do odczytu. Każde `serve` zakłada je od nowa, a trzyma tak długo, jak żyje, więc następny
+//! strażnik dostaje to samo, a pytanie z przerwy czeka w kolejce. Z końcem łącza strażnik kończy też to
+//! słuchanie i połączenia, które na nim przyjął: łącznik łączy się od nowa i trafia do następnego.
 
 use std::io;
 use std::os::fd::OwnedFd;
@@ -25,9 +31,9 @@ use std::time::{Duration, Instant};
 use nix::sys::socket::getsockopt;
 use nix::sys::socket::sockopt::PeerCredentials;
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, watch};
 
-use crate::control::{self, Control, ControlError};
+use crate::control::{self, Control, ControlError, Handover};
 use crate::guard_link::GuardLink;
 use crate::serve_link::ServeLink;
 use crate::supervisor::Backoff;
@@ -36,21 +42,32 @@ use crate::supervisor::Backoff;
 /// gniazda jeszcze nie ma.
 pub const PAUSE: Duration = Duration::from_millis(100);
 
-/// Kolejka gniazda: strażnik jest jeden, zapas jest na jego poprzedni proces.
+/// Kolejka gniazda: strażnik i łącznik są po jednym, zapas jest na ich poprzednie procesy.
 const BACKLOG: i32 = 4;
 
-fn socket() -> io::Result<OwnedFd> {
+fn socket(kind: SocketType) -> io::Result<OwnedFd> {
     Ok(rustix::net::socket_with(
         AddressFamily::UNIX,
-        SocketType::SEQPACKET,
+        kind,
         SocketFlags::CLOEXEC,
         None,
     )?)
 }
 
-/// Nasłuchujące gniazdo pod `path`, do którego może się połączyć każdy użytkownik (sprawdza go
+/// Nasłuchujące gniazdo łącza pod `path`, do którego może się połączyć każdy użytkownik (sprawdza go
 /// [`give`]). Gniazdo poprzedniego `serve` usuwa; coś innego pod tą ścieżką to błąd.
 pub fn listen(path: &Path) -> io::Result<OwnedFd> {
+    bind(path, SocketType::SEQPACKET)
+}
+
+/// Tak samo gniazdo pytań łącznika, które strażnik dostaje razem z portem i na którym sam sprawdza
+/// użytkownika. Poprzednie usuwa także wtedy, gdy żywy strażnik jeszcze go słucha: to `serve`, które
+/// mu je dało, już nie żyje.
+pub fn listen_for_questions(path: &Path) -> io::Result<OwnedFd> {
+    bind(path, SocketType::STREAM)
+}
+
+fn bind(path: &Path, kind: SocketType) -> io::Result<OwnedFd> {
     match std::fs::symlink_metadata(path) {
         Ok(found) if found.file_type().is_socket() => std::fs::remove_file(path)?,
         Ok(_) => {
@@ -63,7 +80,7 @@ pub fn listen(path: &Path) -> io::Result<OwnedFd> {
         Err(error) => return Err(error),
     }
 
-    let socket = socket()?;
+    let socket = socket(kind)?;
     rustix::net::bind(&socket, &SocketAddrUnix::new(path)?)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
     rustix::net::listen(&socket, BACKLOG)?;
@@ -71,12 +88,12 @@ pub fn listen(path: &Path) -> io::Result<OwnedFd> {
     Ok(socket)
 }
 
-/// Przyjmuje na `socket` kolejne połączenia użytkownika `user`, każdemu podaje gniazdo portu
-/// strażnika `guard` i prowadzi jego łącze w `link` do końca. Nie wraca; biegnie w swoim wątku.
+/// Przyjmuje na `socket` kolejne połączenia użytkownika `user`, każdemu podaje gniazda strażnika
+/// `sockets` i prowadzi jego łącze w `link` do końca. Nie wraca; biegnie w swoim wątku.
 ///
 /// Po łączu, które się skończyło, następne połączenie czeka przerwę [`Backoff`]: strażnik, który
 /// pada od razu, nie zajmuje `serve`.
-pub fn give(socket: &OwnedFd, guard: &OwnedFd, user: u32, link: &GuardLink) -> ! {
+pub fn give(socket: &OwnedFd, sockets: &Handover, user: u32, link: &GuardLink) -> ! {
     let mut backoff = Backoff::default();
     let mut generation = 0;
     loop {
@@ -88,9 +105,9 @@ pub fn give(socket: &OwnedFd, guard: &OwnedFd, user: u32, link: &GuardLink) -> !
                 continue;
             }
         };
-        let given = guard
+        let given = sockets
             .try_clone()
-            .and_then(|guard| control::send(&end, Control::Guard(guard)));
+            .and_then(|sockets| control::send(&end, Control::Handover(sockets)));
         if let Err(error) = given {
             tracing::warn!(%error, "the port of the guard to the guard");
             std::thread::sleep(PAUSE);
@@ -123,17 +140,18 @@ fn accept(socket: &OwnedFd, user: u32) -> io::Result<OwnedFd> {
     Ok(end)
 }
 
-/// Łączy się z gniazdem pod `path` i bierze gniazdo portu strażnika: łącze z `serve` i ten port.
+/// Łączy się z gniazdem pod `path` i bierze gniazda strażnika: łącze z `serve` i te gniazda.
 /// Czeka, dopóki `serve` ma poprzednie połączenie.
-pub fn take(path: &Path) -> Result<(OwnedFd, OwnedFd), ControlError> {
-    let link = socket()?;
+pub fn take(path: &Path) -> Result<(OwnedFd, Handover), ControlError> {
+    let link = socket(SocketType::SEQPACKET)?;
     let address = SocketAddrUnix::new(path).map_err(io::Error::from)?;
     rustix::io::retry_on_intr(|| rustix::net::connect(&link, &address)).map_err(io::Error::from)?;
     match control::receive(&link)? {
-        Some(Control::Guard(guard)) => Ok((link, guard)),
-        Some(Control::Cell(_)) => {
-            Err(io::Error::other("the sockets of the cell, not of the guard").into())
-        }
+        Some(Control::Handover(sockets)) => Ok((link, sockets)),
+        Some(Control::Cell(_) | Control::Guard(_)) => Err(io::Error::other(
+            "a message of the supervisor, not the sockets of the guard",
+        )
+        .into()),
         None => Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "the cell closed the connection without the port of the guard",
@@ -142,29 +160,28 @@ pub fn take(path: &Path) -> Result<(OwnedFd, OwnedFd), ControlError> {
     }
 }
 
-/// Port strażnika na czas jednego łącza.
+/// Gniazda strażnika na czas jednego łącza.
 #[derive(Debug)]
-pub struct Port {
-    /// Gniazdo nasłuchujące na porcie strażnika.
-    pub listener: OwnedFd,
-    /// Kończy się (błędem kanału) z końcem łącza: strażnik przestaje wtedy przyjmować na
-    /// `listener` i zamyka go.
-    pub over: oneshot::Receiver<()>,
+pub struct Given {
+    pub sockets: Handover,
+    /// Kończy się (błędem kanału) z końcem łącza: strażnik przestaje wtedy przyjmować na `sockets`
+    /// i zamyka je.
+    pub over: watch::Receiver<()>,
 }
 
-/// Trzyma strażnika przy `serve`: łączy się pod `path`, podaje port do `ports` i prowadzi łącze
-/// w `link` do końca, a potem od nowa. Kończy się, gdy nikt już nie bierze portów; biegnie
+/// Trzyma strażnika przy `serve`: łączy się pod `path`, podaje gniazda do `given` i prowadzi łącze
+/// w `link` do końca, a potem od nowa. Kończy się, gdy nikt już ich nie bierze; biegnie
 /// w swoim wątku.
-pub fn follow(path: &Path, link: &ServeLink, ports: &mpsc::Sender<Port>) {
+pub fn follow(path: &Path, link: &ServeLink, given: &mpsc::Sender<Given>) {
     let mut backoff = Backoff::default();
     let mut waiting = false;
     loop {
         match take(path) {
-            Ok((end, listener)) => {
+            Ok((end, sockets)) => {
                 waiting = false;
                 let started = Instant::now();
-                let (held, over) = oneshot::channel();
-                if ports.blocking_send(Port { listener, over }).is_err() {
+                let (held, over) = watch::channel(());
+                if given.blocking_send(Given { sockets, over }).is_err() {
                     return;
                 }
                 link.follow(end);
@@ -210,13 +227,17 @@ mod tests {
         rustix::process::geteuid().as_raw()
     }
 
-    /// Gniazdo komórki w `dir` dla użytkownika `user`, które podaje `guard`.
+    /// Gniazdo komórki bez łącznika w `dir` dla użytkownika `user`, które podaje `guard`.
     fn cell(dir: &Path, guard: OwnedFd, user: u32) -> (std::path::PathBuf, Arc<GuardLink>) {
         let path = dir.join("cell.sock");
         let socket = listen(&path).unwrap();
         let link = Arc::new(GuardLink::default());
         let giving = Arc::clone(&link);
-        std::thread::spawn(move || give(&socket, &guard, user, &giving));
+        let sockets = Handover {
+            guard,
+            ledger: None,
+        };
+        std::thread::spawn(move || give(&socket, &sockets, user, &giving));
         (path, link)
     }
 
@@ -239,8 +260,9 @@ mod tests {
                 .generation
         };
 
-        let (first, socket) = take(&path).unwrap();
-        assert_eq!(crate::server::bound_port(&socket).unwrap(), number);
+        let (first, sockets) = take(&path).unwrap();
+        assert_eq!(crate::server::bound_port(&sockets.guard).unwrap(), number);
+        assert!(sockets.ledger.is_none());
         assert_eq!(generation().await, 1);
 
         let next = {
@@ -250,11 +272,11 @@ mod tests {
         tokio::time::sleep(PAUSE * 3).await;
         assert!(!next.is_finished(), "a second guard next to the first");
         drop(first);
-        let (_second, socket) = tokio::time::timeout(Duration::from_secs(5), next)
+        let (_second, sockets) = tokio::time::timeout(Duration::from_secs(5), next)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(crate::server::bound_port(&socket).unwrap(), number);
+        assert_eq!(crate::server::bound_port(&sockets.guard).unwrap(), number);
         assert_eq!(generation().await, 2);
     }
 
@@ -271,6 +293,28 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(*link.state().borrow(), None);
+    }
+
+    /// Nowe gniazdo pytań łącznika zastępuje poprzednie, którego ktoś jeszcze słucha: łącznik, który
+    /// łączy się pod tą samą ścieżką, trafia do nowego.
+    #[test]
+    fn the_questions_go_to_the_newest_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sock");
+        let listen = || {
+            let socket = listen_for_questions(&path).unwrap();
+            let listener = std::os::unix::net::UnixListener::from(socket);
+            listener.set_nonblocking(true).unwrap();
+            listener
+        };
+        let former = listen();
+        let current = listen();
+        let _asking = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        assert!(current.accept().is_ok());
+        let refused = former.accept().unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o666);
     }
 
     /// Gniazdo poprzedniego `serve` ustępuje nowemu, a każdy użytkownik może się z nim połączyć;

@@ -5,8 +5,10 @@
 //! `unsafe`):
 //!
 //! - [`Control::Cell`] raz, zaraz po starcie `serve`: gniazdo komórki i gniazdo sondy;
-//! - [`Control::Guard`] raz, gdy nadzorca komórki związał port strażnika: jego gniazdo. Tą samą
-//!   wiadomością `serve` podaje je strażnikowi w drugim kontenerze ([`crate::handover`]).
+//! - [`Control::Guard`] raz, gdy nadzorca komórki związał port strażnika: jego gniazdo.
+//!
+//! [`Control::Handover`] idzie innym połączeniem: nią `serve` podaje strażnikowi w drugim kontenerze
+//! jego gniazda ([`crate::handover`]).
 //!
 //! Dziecko strażnika nie dostaje przez gniazdo sterujące nic. Koniec gniazda mówi każdemu
 //! dziecku, że nadzorcy już nie ma.
@@ -14,8 +16,8 @@
 //! Wiadomość: `u8 wersja ‖ u8 rodzaj`, dokładnie [`MESSAGE`] bajtów, i tyle deskryptorów, ile
 //! niesie rodzaj. Odbiorca bierze deskryptory z `MSG_CMSG_CLOEXEC` (nie przechodzą przez `exec`),
 //! odrzuca wiadomość uciętą (`MSG_TRUNC`, `MSG_CTRUNC`), o innej długości, wersji, rodzaju albo
-//! liczbie deskryptorów i sprawdza rodzaj każdego gniazda (`SO_TYPE`, `SO_DOMAIN`,
-//! `SO_ACCEPTCONN`). Odrzucone deskryptory zamyka.
+//! liczbie deskryptorów i sprawdza każde gniazdo na jego miejscu (`SO_TYPE`, `SO_DOMAIN`,
+//! `SO_ACCEPTCONN`): port to TCP, a gniazdo pytań łącznika jest uniksowe. Odrzucone deskryptory zamyka.
 //!
 //! Nadawca wysyła bez czekania (`MSG_DONTWAIT`) i bez SIGPIPE (`MSG_NOSIGNAL`): dziecko, które
 //! nie czyta, nie zatrzymuje nadzorcy, tylko kończy się jako dziecko, którego nie da się
@@ -23,7 +25,7 @@
 
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 
 use rustix::net::{
     AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
@@ -32,24 +34,46 @@ use rustix::net::{
 use thiserror::Error;
 
 /// Wersja wiadomości sterujących.
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 
 /// Długość każdej wiadomości: wersja i rodzaj.
 pub const MESSAGE: usize = 2;
 
-/// Najwięcej deskryptorów jednej wiadomości: [`Control::Cell`].
+/// Najwięcej deskryptorów jednej wiadomości: [`Control::Cell`] i [`Control::Handover`].
 const MOST_DESCRIPTORS: usize = 2;
 
 const CELL: u8 = 1;
 const GUARD: u8 = 2;
+const HANDOVER: u8 = 3;
 
 /// Wiadomość z gniazdami nasłuchującymi.
 #[derive(Debug)]
 pub enum Control {
     /// Gniazdo komórki i gniazdo sondy, w tej kolejności.
     Cell([OwnedFd; 2]),
-    /// Gniazdo strażnika.
+    /// Port strażnika od nadzorcy dla `serve`.
     Guard(OwnedFd),
+    /// To, co `serve` podaje strażnikowi.
+    Handover(Handover),
+}
+
+/// Gniazda, na których strażnik odpowiada.
+#[derive(Debug)]
+pub struct Handover {
+    /// Port strażnika.
+    pub guard: OwnedFd,
+    /// Gniazdo pytań łącznika o miejsca usług, w komórce z łącznikiem.
+    pub ledger: Option<OwnedFd>,
+}
+
+impl Handover {
+    /// Te same gniazda z własnymi deskryptorami.
+    pub fn try_clone(&self) -> io::Result<Handover> {
+        Ok(Handover {
+            guard: self.guard.try_clone()?,
+            ledger: self.ledger.as_ref().map(OwnedFd::try_clone).transpose()?,
+        })
+    }
 }
 
 impl Control {
@@ -58,6 +82,7 @@ impl Control {
         Ok(match self {
             Control::Cell([cell, probe]) => Control::Cell([cell.try_clone()?, probe.try_clone()?]),
             Control::Guard(guard) => Control::Guard(guard.try_clone()?),
+            Control::Handover(handover) => Control::Handover(handover.try_clone()?),
         })
     }
 }
@@ -79,8 +104,26 @@ pub enum ControlError {
     Descriptors { kind: u8, count: usize },
     #[error("a control message with ancillary data other than descriptors")]
     Ancillary,
-    #[error("a descriptor of a control message is not a listening TCP socket")]
-    Listener,
+    #[error("a descriptor of a control message is not a listening {0} socket")]
+    Listener(Place),
+}
+
+/// Rodzaj gniazda na jego miejscu w wiadomości.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// Port: IPv4 albo IPv6.
+    Tcp,
+    /// Gniazdo uniksowe.
+    Unix,
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Place::Tcp => "TCP",
+            Place::Unix => "UNIX stream",
+        })
+    }
 }
 
 /// Para `AF_UNIX`/`SOCK_SEQPACKET` z `CLOEXEC` na gniazdo sterujące. SEQPACKET zachowuje granice
@@ -99,6 +142,13 @@ pub fn send(control: impl AsFd, message: Control) -> io::Result<()> {
     let (kind, descriptors) = match &message {
         Control::Cell([cell, probe]) => (CELL, vec![cell.as_fd(), probe.as_fd()]),
         Control::Guard(guard) => (GUARD, vec![guard.as_fd()]),
+        Control::Handover(Handover { guard, ledger }) => {
+            let ledger = ledger.as_ref().map(OwnedFd::as_fd);
+            (
+                HANDOVER,
+                [guard.as_fd()].into_iter().chain(ledger).collect(),
+            )
+        }
     };
     let bytes = [VERSION, kind];
 
@@ -168,38 +218,48 @@ pub fn receive(control: impl AsFd) -> Result<Option<Control>, ControlError> {
     if version != VERSION {
         return Err(ControlError::Version(version));
     }
-    for descriptor in &descriptors {
-        check_listener(descriptor.as_fd())?;
-    }
     let count = descriptors.len();
-    let refused = move |_| ControlError::Descriptors { kind, count };
-    let message = match kind {
-        CELL => Control::Cell(<[OwnedFd; 2]>::try_from(descriptors).map_err(refused)?),
-        GUARD => {
-            let [guard] = <[OwnedFd; 1]>::try_from(descriptors).map_err(refused)?;
-            Control::Guard(guard)
+    let refused = ControlError::Descriptors { kind, count };
+    let mut descriptors = descriptors.into_iter();
+    let message = match (kind, descriptors.next(), descriptors.next()) {
+        (CELL, Some(cell), Some(probe)) => {
+            Control::Cell([check(cell, Place::Tcp)?, check(probe, Place::Tcp)?])
         }
-        kind => return Err(ControlError::Kind(kind)),
+        (GUARD, Some(guard), None) => Control::Guard(check(guard, Place::Tcp)?),
+        (HANDOVER, Some(guard), ledger) => Control::Handover(Handover {
+            guard: check(guard, Place::Tcp)?,
+            ledger: ledger
+                .map(|ledger| check(ledger, Place::Unix))
+                .transpose()?,
+        }),
+        (CELL | GUARD | HANDOVER, ..) => return Err(refused),
+        (kind, ..) => return Err(ControlError::Kind(kind)),
     };
+    if descriptors.next().is_some() {
+        return Err(refused);
+    }
 
     Ok(Some(message))
 }
 
-/// Nasłuchujące gniazdo strumieniowe IPv4 albo IPv6. Deskryptor, który nie jest gniazdem
-/// (`ENOTSOCK` przy pytaniu o rodzaj), to ta sama nazwana odmowa.
-fn check_listener(socket: BorrowedFd<'_>) -> Result<(), ControlError> {
+/// `socket`, jeśli jest nasłuchującym gniazdem strumieniowym rodzaju `place`. Deskryptor, który nie
+/// jest gniazdem (`ENOTSOCK` przy pytaniu o rodzaj), to ta sama nazwana odmowa.
+fn check(socket: OwnedFd, place: Place) -> Result<OwnedFd, ControlError> {
+    let families: &[AddressFamily] = match place {
+        Place::Tcp => &[AddressFamily::INET, AddressFamily::INET6],
+        Place::Unix => &[AddressFamily::UNIX],
+    };
     let listener = (|| {
-        let domain = rustix::net::sockopt::socket_domain(socket)?;
         Ok::<_, rustix::io::Errno>(
-            rustix::net::sockopt::socket_type(socket)? == SocketType::STREAM
-                && (domain == AddressFamily::INET || domain == AddressFamily::INET6)
-                && rustix::net::sockopt::socket_acceptconn(socket)?,
+            rustix::net::sockopt::socket_type(&socket)? == SocketType::STREAM
+                && families.contains(&rustix::net::sockopt::socket_domain(&socket)?)
+                && rustix::net::sockopt::socket_acceptconn(&socket)?,
         )
     })();
     if listener != Ok(true) {
-        return Err(ControlError::Listener);
+        return Err(ControlError::Listener(place));
     }
-    Ok(())
+    Ok(socket)
 }
 
 /// Gniazdo sterujące dziecka w środowisku tokio.
@@ -237,10 +297,19 @@ impl Receiver {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::BorrowedFd;
+
     use super::*;
 
     fn listener() -> OwnedFd {
         crate::server::bind(0).unwrap().into()
+    }
+
+    /// Nasłuchujące gniazdo uniksowe w `dir`.
+    fn ledger(dir: &tempfile::TempDir) -> OwnedFd {
+        std::os::unix::net::UnixListener::bind(dir.path().join("ledger.sock"))
+            .unwrap()
+            .into()
     }
 
     fn port(socket: &OwnedFd) -> u16 {
@@ -280,6 +349,21 @@ mod tests {
             panic!("not the socket of the guard");
         };
         assert_eq!(port(&guard), guard_port);
+
+        // Strażnik dostaje port i, w komórce z łącznikiem, gniazdo jego pytań.
+        let dir = tempfile::tempdir().unwrap();
+        for ledger in [None, Some(ledger(&dir))] {
+            let with_ledger = ledger.is_some();
+            let guard = guard.try_clone().unwrap();
+            let handover = Handover { guard, ledger };
+            let handover = Control::Handover(handover).try_clone().unwrap();
+            send(&supervisor, handover).unwrap();
+            let Some(Control::Handover(got)) = receive(&child).unwrap() else {
+                panic!("not the sockets for the guard");
+            };
+            assert_eq!(port(&got.guard), guard_port);
+            assert_eq!(got.ledger.is_some(), with_ledger);
+        }
 
         drop(supervisor);
         assert!(receive(&child).unwrap().is_none());
@@ -323,13 +407,13 @@ mod tests {
             raw(&[VERSION], &[one]),
             Err(ControlError::Length(1))
         ));
-        for version in [1, 3] {
+        for version in [2, 4] {
             assert!(matches!(
                 raw(&[version, GUARD], &[one]),
                 Err(ControlError::Version(got)) if got == version
             ));
         }
-        for kind in [0, 3] {
+        for kind in [0, 4] {
             assert!(matches!(
                 raw(&[VERSION, kind], &[one]),
                 Err(ControlError::Kind(got)) if got == kind
@@ -340,6 +424,7 @@ mod tests {
             (CELL, &[one][..]),
             (GUARD, &[][..]),
             (GUARD, &[one, one][..]),
+            (HANDOVER, &[][..]),
         ] {
             assert!(
                 matches!(
@@ -353,14 +438,17 @@ mod tests {
         }
         // Trzy deskryptory to odmowa: ucięta, gdy nie mieszczą się w miejscu na dwa, albo o złej
         // liczbie, gdy miejsce od rustix ma zapas wyrównania.
-        assert!(matches!(
-            raw(&[VERSION, CELL], &[one, one, one]),
-            Err(ControlError::Truncated
-                | ControlError::Descriptors {
-                    kind: CELL,
-                    count: 3
-                })
-        ));
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(&dir);
+        for (kind, second) in [(CELL, one), (HANDOVER, ledger.as_fd())] {
+            assert!(
+                matches!(
+                    raw(&[VERSION, kind], &[one, second, one]),
+                    Err(ControlError::Truncated | ControlError::Descriptors { count: 3, .. })
+                ),
+                "{kind}"
+            );
+        }
     }
 
     #[test]
@@ -384,20 +472,47 @@ mod tests {
             unix.as_fd(),
             datagram.as_fd(),
         ] {
-            for (kind, descriptors) in [
-                (GUARD, vec![wrong]),
-                (CELL, vec![wrong, listener.as_fd()]),
-                (CELL, vec![listener.as_fd(), wrong]),
+            for (kind, descriptors, place) in [
+                (GUARD, vec![wrong], Place::Tcp),
+                (CELL, vec![wrong, listener.as_fd()], Place::Tcp),
+                (CELL, vec![listener.as_fd(), wrong], Place::Tcp),
+                (HANDOVER, vec![wrong], Place::Tcp),
+                (HANDOVER, vec![listener.as_fd(), wrong], Place::Unix),
             ] {
                 assert!(
                     matches!(
                         raw(&[VERSION, kind], &descriptors),
-                        Err(ControlError::Listener)
+                        Err(ControlError::Listener(got)) if got == place
                     ),
                     "{kind} {wrong:?}"
                 );
             }
         }
+    }
+
+    /// Port i gniazdo pytań łącznika mają swoje miejsca: zamienione, dwa porty, samo gniazdo pytań
+    /// i gniazdo uniksowe w miejscu portu to odmowa.
+    #[test]
+    fn each_socket_of_the_guard_has_its_place() {
+        let port = listener();
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(&dir);
+        let (port, ledger) = (port.as_fd(), ledger.as_fd());
+        for (kind, descriptors, place) in [
+            (HANDOVER, vec![ledger, port], Place::Tcp),
+            (HANDOVER, vec![ledger], Place::Tcp),
+            (HANDOVER, vec![ledger, ledger], Place::Tcp),
+            (HANDOVER, vec![port, port], Place::Unix),
+            (GUARD, vec![ledger], Place::Tcp),
+            (CELL, vec![port, ledger], Place::Tcp),
+        ] {
+            let refused = raw(&[VERSION, kind], &descriptors);
+            assert!(
+                matches!(refused, Err(ControlError::Listener(got)) if got == place),
+                "{kind} {descriptors:?} {refused:?}"
+            );
+        }
+        assert!(raw(&[VERSION, HANDOVER], &[port, ledger]).is_ok());
     }
 
     /// Nadzorca nie czeka na dziecko, które nie czyta: pełna kolejka to błąd od razu.

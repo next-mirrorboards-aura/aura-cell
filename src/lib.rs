@@ -86,5 +86,9 @@ pub const PROGRAM_USER: u32 = 64793;
 /// Gniazdo kluczy łącznika, w tym samym wolumenie co [`CELL_SOCKET`]; jest tylko w komórce z łącznikiem.
 pub const KEYS_SOCKET: &str = "/run/aura-cell/keys.sock";
 
+/// Gniazdo pytań łącznika o miejsca usług, tam, gdzie [`KEYS_SOCKET`]: zakłada je `serve`, a odpowiada na
+/// nim strażnik ([`handover`]).
+pub const LEDGER_SOCKET: &str = "/run/aura-cell/ledger.sock";
+
 /// Gniazdo wywołań programu, w wolumenie, do którego pisze tylko łącznik.
 pub const CONNECTOR_SOCKET: &str = "/run/aura-connector/connector.sock";

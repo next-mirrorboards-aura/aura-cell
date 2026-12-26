@@ -31,7 +31,8 @@
 //! - `AURA_CELL_GUARD_USER`: użytkownik strażnika, którego komórka przyjmuje na tym gnieździe,
 //!   domyślnie [`crate::GUARD_USER`]; tylko w buildzie testów;
 //! - `AURA_CELL_KEYS_SOCKET`, `AURA_CELL_CONNECTOR_USER`: gniazdo kluczy łącznika i jego użytkownik,
-//!   domyślnie [`crate::KEYS_SOCKET`] i [`crate::CONNECTOR_USER`]; tylko w buildzie testów;
+//!   domyślnie [`crate::KEYS_SOCKET`] i [`crate::CONNECTOR_USER`]; tylko w buildzie testów. Gniazdo pytań
+//!   łącznika do strażnika ([`crate::LEDGER_SOCKET`]) leży zawsze w tym samym katalogu ([`ledger_socket`]);
 //! - `AURA_CELL_CONNECTOR_SOCKET`, `AURA_CELL_PROGRAM_USER`: gniazdo wywołań programu i jego użytkownik,
 //!   domyślnie [`crate::CONNECTOR_SOCKET`] i [`crate::PROGRAM_USER`]; tylko w buildzie testów;
 //! - `AURA_CELL_NODE`: adres węzła poda, tylko w kontenerze komórki. Z nim i z `KUBERNETES_SERVICE_HOST`
@@ -184,6 +185,11 @@ pub fn resolver(lookup: impl Fn(&str) -> Option<String>) -> PathBuf {
 /// Gniazdo, z którego łącznik bierze klucze.
 pub fn keys_socket(lookup: impl Fn(&str) -> Option<String>) -> PathBuf {
     path_of(&lookup, "AURA_CELL_KEYS_SOCKET", crate::KEYS_SOCKET)
+}
+
+/// Gniazdo, na którym strażnik odpowiada łącznikowi: obok gniazda kluczy, bez własnego ustawienia.
+pub fn ledger_socket(lookup: impl Fn(&str) -> Option<String>) -> PathBuf {
+    keys_socket(lookup).with_file_name("ledger.sock")
 }
 
 /// Gniazdo, na którym łącznik przyjmuje wywołania programu.
@@ -424,6 +430,7 @@ mod tests {
         assert_eq!(pod_probes(|_| Some("1".to_owned())), Ok(false));
         assert_eq!(socket(set), PathBuf::from(crate::CELL_SOCKET));
         assert_eq!(keys_socket(set), PathBuf::from(crate::KEYS_SOCKET));
+        assert_eq!(ledger_socket(set), PathBuf::from(crate::LEDGER_SOCKET));
         assert_eq!(
             connector_socket(set),
             PathBuf::from(crate::CONNECTOR_SOCKET)
@@ -665,6 +672,11 @@ mod tests {
             let set = |name: &str| (name == variable).then(|| "/tmp/s".to_owned());
             assert_eq!(read(&set), PathBuf::from("/tmp/s"));
         }
+        // Gniazdo pytań nie ma swojej zmiennej: idzie za gniazdem kluczy.
+        assert_eq!(ledger_socket(|_| None), PathBuf::from(crate::LEDGER_SOCKET));
+        let keys =
+            |name: &str| (name == "AURA_CELL_KEYS_SOCKET").then(|| "/a/keys.sock".to_owned());
+        assert_eq!(ledger_socket(keys), PathBuf::from("/a/ledger.sock"));
 
         type User = fn(Lookup) -> Result<u32, ConfigError>;
         let users: [(&'static str, User, u32); 3] = [
@@ -839,6 +851,10 @@ mod tests {
             file["link_path"].as_str().map(std::path::Path::new)
         );
         assert_eq!(file["connector_keys_socket"], crate::KEYS_SOCKET);
+        assert_eq!(
+            std::path::Path::new(crate::LEDGER_SOCKET).parent(),
+            std::path::Path::new(crate::KEYS_SOCKET).parent()
+        );
         assert_eq!(file["connector_socket"], crate::CONNECTOR_SOCKET);
         assert_eq!(
             file["connector"]["command"],

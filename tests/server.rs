@@ -2606,7 +2606,7 @@ mod supervised {
     /// kontenerów: pełna konfiguracja strażnika, porty od systemu i użytkownik testu jako strażnik.
     struct Pod {
         _volumes: GuardDirectories,
-        _link: tempfile::TempDir,
+        link: tempfile::TempDir,
         environment: Vec<(String, String)>,
     }
 
@@ -2639,6 +2639,14 @@ mod supervised {
                         "AURA_CELL_GUARD_USER",
                         rustix::process::geteuid().as_raw().to_string(),
                     ),
+                    (
+                        "AURA_CELL_CONNECTOR_USER",
+                        rustix::process::geteuid().as_raw().to_string(),
+                    ),
+                    (
+                        "AURA_CELL_KEYS_SOCKET",
+                        link.path().join("keys.sock").to_str().unwrap().to_owned(),
+                    ),
                 ]
                 .map(|(name, value)| (name.to_owned(), value)),
             );
@@ -2649,7 +2657,7 @@ mod supervised {
             );
             Pod {
                 _volumes: volumes,
-                _link: link,
+                link,
                 environment: variables,
             }
         }
@@ -2676,7 +2684,8 @@ mod supervised {
     /// konfiguracji, zanim dojdzie do tego, co sprawdza.
     #[test]
     fn the_guard_takes_the_environment_of_the_tests() {
-        let pod = Pod::new(DEV);
+        let [(name, list)] = with_a_connector();
+        let pod = Pod::new(&[("AURA_CELL_DEV", "1"), (name, &list)]);
         let environment = pod.environment.iter();
         aura_cell::config::guard_config(
             environment.map(|(name, value)| (name.into(), value.into())),
@@ -2934,6 +2943,135 @@ mod supervised {
         passes(&cell, probe, GUARDED_PATH).await;
         guarded(&guard, port).await;
         assert_eq!(guard.children(), [guarding], "{}", guard.log());
+    }
+
+    /// Połączenie łącznika z gniazdem pytań `path`, na którym strażnik odpowiedział początkiem HTTP/2
+    /// z najwyżej tyloma pytaniami naraz, ile daje łącznikowi. Próbuje, aż ktoś odpowie, najwyżej [`HUNG`];
+    /// potem mówi, co było na końcu, i pokazuje dzienniki `containers`.
+    async fn answered(path: &Path, containers: &[&Container]) -> tokio::net::UnixStream {
+        let until = tokio::time::Instant::now() + HUNG;
+        loop {
+            let answer = tokio::time::timeout_at(until, async {
+                let mut stream = tokio::net::UnixStream::connect(path).await?;
+                // Początek klienta z pustą ramką SETTINGS; serwer odpowiada najpierw swoją.
+                stream
+                    .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+                    .await?;
+                let mut head = [0; 9];
+                stream.read_exact(&mut head).await?;
+                assert_eq!(head[3], 4, "the first frame is SETTINGS");
+                let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+                let mut settings = vec![0; usize::try_from(length).unwrap()];
+                stream.read_exact(&mut settings).await?;
+                Ok::<_, io::Error>((stream, settings))
+            })
+            .await;
+            let last = match answer {
+                Ok(Ok((stream, settings))) => {
+                    // SETTINGS_MAX_CONCURRENT_STREAMS to ustawienie 3.
+                    let most = [
+                        &[0, 3][..],
+                        &aura_guard::local::CONNECTOR_STREAMS.to_be_bytes(),
+                    ];
+                    assert!(settings.chunks(6).any(|setting| setting == most.concat()));
+                    return stream;
+                }
+                last => format!("{last:?}"),
+            };
+            // `timeout_at` pyta najpierw połączenie, a zegar dopiero, gdy ono czeka: połączenie, które pada od
+            // razu, nigdy nie przekracza terminu.
+            if tokio::time::Instant::now() >= until {
+                let logs: Vec<String> = containers.iter().map(|one| one.log()).collect();
+                panic!(
+                    "no answer on the socket of the questions (last: {last}):\n{}",
+                    logs.join("\n")
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Czekanie na odpowiedź kończy się w swoim czasie także wtedy, gdy każde połączenie pada od razu.
+    #[tokio::test(start_paused = true)]
+    #[should_panic(expected = "no answer on the socket of the questions (last: Ok(Err(")]
+    async fn a_wait_for_an_answer_ends_though_every_connection_fails_at_once() {
+        let empty = tempfile::tempdir().unwrap();
+        let path = empty.path().join("ledger.sock");
+        tokio::time::timeout(2 * HUNG, answered(&path, &[]))
+            .await
+            .expect("the wait ended in its time");
+    }
+
+    /// Czeka na koniec połączenia `stream`.
+    async fn ends(mut stream: tokio::net::UnixStream) {
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(HUNG, stream.read_to_end(&mut rest))
+            .await
+            .expect("the end of the connection of the connector");
+    }
+
+    /// Lista połączeń usługi w środowisku poda.
+    fn with_a_connector() -> [(&'static str, String); 1] {
+        let list = super::connected::list().encode();
+        [(aura_chain_sdk::cell::connections::CONNECTOR_LIST, list)]
+    }
+
+    /// Strażnik odpowiada łącznikowi na gnieździe, które podało mu `serve`, także po restarcie `serve`
+    /// (nowe gniazdo) i po własnym (to samo). Koniec łącza kończy połączenie, które strażnik już przyjął.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_connector_asks_the_guard_after_a_restart_of_either_side() {
+        let [(name, list)] = with_a_connector();
+        let pod = Pod::new(&[(name, &list)]);
+        let path = pod.link.path().join("ledger.sock");
+        let cell = pod.cell(DEV);
+        let guard = pod.guard();
+        let first = answered(&path, &[&cell, &guard]).await;
+        let guarding = guard.child(1).await;
+
+        signal(cell.child(1).await, Signal::KILL);
+        ends(first).await;
+        let second = answered(&path, &[&cell, &guard]).await;
+        let serving = cell.child(2).await;
+        assert_eq!(guard.children(), [guarding], "{}", guard.log());
+
+        signal(guarding, Signal::KILL);
+        ends(second).await;
+        let _third = answered(&path, &[&cell, &guard]).await;
+        assert_eq!(guard.children().len(), 2, "{}", guard.log());
+        assert_eq!(cell.children().last(), Some(&serving), "{}", cell.log());
+    }
+
+    /// Na gnieździe pytań strażnik odpowiada tylko użytkownikowi łącznika.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_user_than_the_connector_gets_no_answer_of_the_guard() {
+        let other = (rustix::process::geteuid().as_raw() + 1).to_string();
+        let [(name, list)] = with_a_connector();
+        let pod = Pod::new(&[(name, &list), ("AURA_CELL_CONNECTOR_USER", &other)]);
+        let cell = pod.cell(DEV);
+        let guard = pod.guard();
+        passes(&cell, ports(&cell).await.probe, GUARDED_PATH).await;
+        let path = pod.link.path().join("ledger.sock");
+        let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(HUNG, stream.read_to_end(&mut got))
+            .await
+            .expect("the guard closes the connection")
+            .unwrap();
+        assert_eq!(got, b"");
+        guard.wait(&format!("is not {other}"), 1).await;
+    }
+
+    /// Komórka bez łącznika nie ma jego gniazd, a strażnik działa jak zwykle.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cell_without_a_connector_has_no_socket_for_its_questions() {
+        let pod = Pod::new(&[]);
+        let cell = pod.cell(DEV);
+        let guard = pod.guard();
+        passes(&cell, ports(&cell).await.probe, GUARDED_PATH).await;
+        guarded(&guard, guard_port(&cell).await).await;
+        for name in ["keys.sock", "ledger.sock"] {
+            assert!(!pod.link.path().join(name).exists(), "{name}");
+        }
     }
 
     /// Port strażnika, który zajął najemca, nie kończy komórki: raport i sonda startu działają,

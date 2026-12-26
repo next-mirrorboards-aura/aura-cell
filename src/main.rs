@@ -35,9 +35,9 @@ mod cell {
     use aura_cell::binding::Binding;
     use aura_cell::config::{self, Source};
     use aura_cell::connector::Connector;
-    use aura_cell::control::{self, Control, Receiver};
+    use aura_cell::control::{self, Control, Handover, Receiver};
     use aura_cell::guard_link::GuardLink;
-    use aura_cell::handover::{self, Port};
+    use aura_cell::handover::{self, Given};
     use aura_cell::inbox::Inbox;
     use aura_cell::network::Network;
     use aura_cell::report::{self, Reporter, System, TSM_REPORT, Tsm};
@@ -48,6 +48,7 @@ mod cell {
     use aura_cell::supervisor::{self, Child};
     use aura_connector::held::Held;
     use aura_guard::life::Started;
+    use aura_guard::local::{self, Neighbour};
     use korea::envelope::Envelope as _;
     use korea::server::{Server, ServerEnvelope};
     use rustix::process::DumpableBehavior;
@@ -271,6 +272,7 @@ mod cell {
         let path = config::socket(variable);
         let user = config::guard_user(variable)?;
         let keys = config::keys_socket(variable);
+        let questions = config::ledger_socket(variable);
         let connector_user = config::connector_user(variable)?;
 
         runtime()?.block_on(async move {
@@ -285,20 +287,25 @@ mod cell {
                 async move { network.follow(targets).await }
             });
             tokio::spawn(inbox.follow());
+            let mut ledger = None;
             if let Some(connector) = connector {
+                ledger = Some(handover::listen_for_questions(&questions)?);
                 let listener = aura_connector::socket::listen(&keys)?;
                 let link = Arc::clone(&link);
                 tokio::spawn(async move { connector.run(listener, connector_user, &link).await });
             }
-            let mut link = Some(link);
+            let mut handing = Some((link, ledger));
             let stopping = stopped(Receiver::new(control)?, move |message| {
-                let (Control::Guard(guard), Some(link)) = (message, link.take()) else {
+                let (Control::Guard(guard), Some((link, ledger))) = (message, handing.take())
+                else {
                     return Err("another socket of the guard from the supervisor".into());
                 };
                 let socket = handover::listen(&path)?;
                 std::thread::Builder::new()
                     .name("handover".to_owned())
-                    .spawn(move || handover::give(&socket, &guard, user, &link))?;
+                    .spawn(move || {
+                        handover::give(&socket, &Handover { guard, ledger }, user, &link)
+                    })?;
                 Ok(())
             });
             tokio::pin!(stopping);
@@ -319,7 +326,9 @@ mod cell {
 
     /// Dziecko strażnika (`aura_guard`). Port i łącze bierze od `serve` ([`handover::follow`]):
     /// klucz stanu przychodzi łączem ([`ServeLink`]), a stan strażnika nim wraca. Z końcem łącza
-    /// strażnik przestaje przyjmować na tym porcie, a zaczęte wywołania kończy obok następnego.
+    /// strażnik przestaje przyjmować na tym porcie, a zaczęte wywołania kończy obok następnego. Na
+    /// gnieździe pytań łącznika, jeśli `serve` je podało, odpowiada `aura_guard::local` do tego samego
+    /// końca, ale zaczęte pytania przerywa: łącznik pyta od nowa.
     /// Koniec życia strażnika (awaria, której sam nie naprawi) to koniec dziecka: nadzorca
     /// uruchamia nowe z nowym łączem, a stary klucz oferty z nim ginie.
     fn guard() -> Outcome {
@@ -328,19 +337,22 @@ mod cell {
             config::guard_config(std::env::vars_os(), config::guard_port(variable)?)?;
         let envelope = ServerEnvelope::read(&variables)?;
         let path = config::socket(variable);
+        let connector = Neighbour::connector(config::connector_user(variable)?);
+        let timeout = config.common.guard.chain_timeout.get();
         let control = control_socket()?;
 
         aura_guard::life::runtime()?.block_on(async move {
             let (deliver, deliveries) = mpsc::channel(1);
             let Started {
                 guard,
+                ledger,
                 life,
                 stage,
                 addressee,
             } = aura_guard::life::start(config, deliveries)?;
             let link = ServeLink::new(addressee, stage, deliver)?;
             tokio::spawn(Arc::clone(&link).push());
-            let (give, mut ports) = mpsc::channel(1);
+            let (give, mut given) = mpsc::channel(1);
             std::thread::Builder::new()
                 .name("handover".to_owned())
                 .spawn(move || handover::follow(&path, &link, &give))?;
@@ -356,23 +368,28 @@ mod cell {
                     outcome = &mut stopping => break outcome,
                     ended = &mut life => return Err(format!("the guard ended: {ended}").into()),
                     Some(served) = servers.join_next() => served??,
-                    port = ports.recv() => {
-                        let Port { listener, over } =
-                            port.ok_or("the thread of the port of the guard ended")?;
-                        let server = Server::on(listener.into(), &envelope)?;
+                    taken = given.recv() => {
+                        let Given { sockets, over } =
+                            taken.ok_or("the thread of the port of the guard ended")?;
+                        if let Some(listener) = sockets.ledger {
+                            let listener = std::os::unix::net::UnixListener::from(listener);
+                            listener.set_nonblocking(true)?;
+                            let listener = tokio::net::UnixListener::from_std(listener)?;
+                            let ledger = Arc::clone(&ledger);
+                            let end = end(over.clone(), closed.clone());
+                            servers.spawn(async move {
+                                tokio::select! {
+                                    never = local::serve(listener, connector, ledger, timeout) => match never {},
+                                    () = end => Ok(()),
+                                }
+                            });
+                        }
+                        let server = Server::on(sockets.guard.into(), &envelope)?;
                         tracing::info!(address = %server.local_addr(), "guarding");
                         let guard = guard.clone();
                         let limits = guard.limits();
-                        let mut closed = closed.clone();
-                        servers.spawn(async move {
-                            let shutdown = async move {
-                                tokio::select! {
-                                    _ = over => {}
-                                    _ = closed.wait_for(|closed| *closed) => {}
-                                }
-                            };
-                            server.serve_http(guard, limits, shutdown).await
-                        });
+                        let end = end(over, closed.clone());
+                        servers.spawn(server.serve_http(guard, limits, end));
                     }
                 }
             };
@@ -382,6 +399,14 @@ mod cell {
             }
             outcome
         })
+    }
+
+    /// Koniec łącza `over` albo dziecka `closed`.
+    async fn end(mut over: watch::Receiver<()>, mut closed: watch::Receiver<bool>) {
+        tokio::select! {
+            _ = over.changed() => {}
+            _ = closed.wait_for(|closed| *closed) => {}
+        }
     }
 
     /// Nadzorca łącznika.

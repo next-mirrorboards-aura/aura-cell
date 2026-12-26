@@ -226,9 +226,9 @@ port zna tylko nadzorca.
 ## Przekazanie portu i łącze
 
 Kontenery mają wspólny wolumen w pamięci z gniazdem `/run/aura-cell/cell.sock` (`SOCK_SEQPACKET`; obok
-leży tylko `keys.sock` łącznika). Zakłada je `serve`; strażnik montuje wolumen tylko do odczytu, a najemca wcale.
+leżą tylko `keys.sock` i `ledger.sock` łącznika). Zakłada je `serve`; strażnik montuje wolumen tylko do odczytu, a najemca wcale.
 Strażnik się łączy, `serve` sprawdza jego użytkownika (`SO_PEERCRED`, tylko 64792) i podaje mu
-gniazdo portu 791 wiadomością `Guard`. Dalej to samo połączenie jest łączem (`link`):
+gniazdo portu 791 wiadomością `Handover`, a w komórce z łącznikiem także gniazdo `ledger.sock`. Dalej to samo połączenie jest łączem (`link`):
 - strażnik podaje na nim swój stan i adresata (najem, usługa, skrót konfiguracji, nadawca, epoka)
   od razu i po każdej zmianie;
 - `serve` otwiera pakiet funkcją `open_in_cell` SDK aury kluczem HPKE oferty i podaje strażnikowi
@@ -249,6 +249,10 @@ Klucze łącznika to trzeci sekret pakietu. `serve` sprawdza je z listami i najm
 cokolwiek poda strażnikowi, i trzyma w pamięci tylko te z ostatniej dostawy, na którą strażnik odpowiedział,
 że ją przyjął albo że klucz stanu już ma. Łącznik bierze je z gniazda `/run/aura-cell/keys.sock` (tylko użytkownik 64791), więc po restarcie dostaje
 te same. Klucze znikają po terminie, przy nowszej dostawie i gdy wiązanie usługi wskazuje inny najem.
+
+O miejsce wołanej usługi łącznik pyta strażnika na `/run/aura-cell/ledger.sock` (tylko użytkownik 64791). Gniazdo
+zakłada `serve`, tylko w komórce z łącznikiem i od nowa po swoim restarcie; restart strażnika go nie zmienia.
+Koniec łącza kończy u strażnika także przyjęte połączenia łącznika.
 
 Program woła łącznik na `/run/aura-connector/connector.sock` (tylko użytkownik 64793). Pad łącznika nie
 przerywa wywołań usługi i nie zmienia gotowości komórki. Jego stan jest
