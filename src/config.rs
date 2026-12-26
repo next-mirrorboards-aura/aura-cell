@@ -777,6 +777,45 @@ mod tests {
         assert_eq!(file["cell"], serde_json::Value::Object(ours));
     }
 
+    /// Zmienne `AURA_CELL_*`, które nazywa kod komórki, i te z jej koperty u strażnika to dokładnie zmienne
+    /// `AURA_CELL_*` z listy SDK spoza skrótu. Przy nazwie bez wiersza na liście strażnik odmawia całej
+    /// konfiguracji, więc nie wstałby żaden z procesów komórki, który ją czyta.
+    #[test]
+    fn the_variables_of_the_cell_are_those_of_the_list_of_the_sdk() {
+        use std::collections::BTreeSet;
+
+        use aura_chain_sdk::cell::guard_config::GuardOf;
+        use aura_guard::config::CellEnvelope;
+        use korea::envelope::Envelope as _;
+
+        let mut ours: BTreeSet<String> = CellEnvelope::FIELDS
+            .iter()
+            .map(|field| field.variable(CellEnvelope::KIND))
+            .collect();
+        for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
+            let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+            let code = text.split("\n#[cfg(test)]\n").next().unwrap();
+            // Nazwa to cały napis w cudzysłowie. Zmienną budowy (`option_env!`) czyta kompilator, nie proces.
+            let mut before = "";
+            for piece in code.split('"') {
+                let name = piece.strip_prefix("AURA_CELL_").is_some_and(|rest| {
+                    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+                });
+                if name && !before.ends_with("option_env!(") {
+                    ours.insert(piece.to_owned());
+                }
+                before = piece;
+            }
+        }
+        let listed: BTreeSet<String> = GuardOf::Cell
+            .outside()
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .filter(|name| name.starts_with("AURA_CELL_"))
+            .collect();
+        assert_eq!(ours, listed);
+    }
+
     /// Porty, użytkownik strażnika, gniazdo i ścieżki sond są te same co w pliku dwóch kontenerów
     /// komórki w SDK aury, z którego bierze je operator; obie komendy to komendy tej binarki.
     #[test]

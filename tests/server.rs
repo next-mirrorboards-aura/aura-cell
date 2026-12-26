@@ -2672,6 +2672,19 @@ mod supervised {
 
     const DEV: &[(&str, &str)] = &[("AURA_CELL_DEV", "1")];
 
+    /// Strażnik przyjmuje środowisko, które dają kontenerom testy: bez tego każdy z nich kończyłby się na
+    /// konfiguracji, zanim dojdzie do tego, co sprawdza.
+    #[test]
+    fn the_guard_takes_the_environment_of_the_tests() {
+        let pod = Pod::new(DEV);
+        let environment = pod.environment.iter();
+        aura_cell::config::guard_config(
+            environment.map(|(name, value)| (name.into(), value.into())),
+            0,
+        )
+        .unwrap();
+    }
+
     /// Porty, które nadzorca komórki związał i zgłosił w dzienniku.
     #[derive(Clone, Copy)]
     struct Ports {
@@ -3018,35 +3031,49 @@ mod supervised {
         );
     }
 
-    /// Nadzorca ze złą konfiguracją kończy się błędem bez dziecka, w każdym z kontenerów. Nadzorca
+    /// Nadzorca ze złą konfiguracją kończy się błędem z powodem, bez dziecka, w każdym z kontenerów. Nadzorca
     /// komórki wiąże porty wcześniej (pierwszy krok, przed czymkolwiek wolnym), a z jego końcem
     /// porty wracają.
     #[test]
     fn a_supervisor_of_a_bad_configuration_ends_without_a_child() {
         const BOTH: &[&str] = &["", "guard"];
         const CELL: &[&str] = &[""];
-        for (what, containers, environment) in [
-            ("a bad lease", BOTH, ("AURA_CELL_LEASE", "not a lease")),
-            ("a bad source", CELL, ("AURA_CELL_DEV", "2")),
+        for (what, containers, environment, reason) in [
+            (
+                "a bad lease",
+                BOTH,
+                ("AURA_CELL_LEASE", "not a lease"),
+                "the configuration of the guard: AURA_CELL_LEASE: not a lease of the chain",
+            ),
+            (
+                "a bad source",
+                CELL,
+                ("AURA_CELL_DEV", "2"),
+                r#"AURA_CELL_DEV is "2"; it is 1 or unset"#,
+            ),
             (
                 "an address of the guard from its operator",
                 BOTH,
                 ("KOREA_SERVER_LISTEN", "[::]:0"),
+                "KOREA_SERVER_LISTEN is set by the cell, not by its operator",
             ),
             (
                 "a variable the guard does not know",
                 BOTH,
                 ("AURA_GUARD_UNKNOWN", "1"),
+                "the configuration of the guard: the guard does not know AURA_GUARD_UNKNOWN:",
             ),
             (
                 "a bad permission of probes from the pod",
                 CELL,
                 ("AURA_CELL_POD_PROBES", "yes"),
+                r#"AURA_CELL_POD_PROBES is "yes"; it is 1 or unset"#,
             ),
             (
                 "a bad user of the guard",
                 CELL,
                 ("AURA_CELL_GUARD_USER", "guard"),
+                r#"AURA_CELL_GUARD_USER is "guard"; it is a number of a user or unset"#,
             ),
             (
                 "a sender of small order",
@@ -3055,6 +3082,7 @@ mod supervised {
                     "AURA_GUARD_SENDER",
                     "0100000000000000000000000000000000000000000000000000000000000000",
                 ),
+                r#"the configuration of the guard: AURA_GUARD_SENDER is "0100000000000000000000000000000000000000000000000000000000000000", not 64 lowercase hex digits of a point of edwards25519 in its one encoding, outside its small subgroup"#,
             ),
         ] {
             let pod = Pod::new(&[("AURA_CELL_DEV", "1"), environment]);
@@ -3066,6 +3094,7 @@ mod supervised {
                 };
                 let (status, log) = supervisor.ended(HUNG);
                 assert!(!status.success(), "{what}: {status:?}\n{log}");
+                assert!(log.contains(reason), "{what}: not {reason:?}\n{log}");
                 assert_eq!(
                     log.contains("holding the ports"),
                     container.is_empty(),
@@ -3130,7 +3159,7 @@ mod supervised {
     }
 
     /// `serve` nie wiąże portu samo: bez gniazda sterującego z nasłuchującymi gniazdami TCP na
-    /// swoich portach się nie uruchamia.
+    /// swoich portach się nie uruchamia i mówi, czego mu brakuje.
     #[test]
     fn serve_without_the_sockets_of_its_supervisor_does_not_start() {
         use aura_cell::control::{self, Control};
@@ -3149,28 +3178,53 @@ mod supervised {
             open.push(supervisor);
             std::process::Stdio::from(child)
         };
-        let on_another_port = told(Control::Cell([socket().into(), clone(&probe)]));
+        let other = socket();
+        let other_port = other.local_addr().unwrap().port();
+        let on_another_port = told(Control::Cell([other.into(), clone(&probe)]));
         let swapped = told(Control::Cell([clone(&probe), clone(&listener)]));
         let of_the_guard = told(Control::Guard(clone(&listener)));
         // Gniazdo sterujące bez wiadomości: nadzorca zamknął swój koniec.
         let (closed, silent) = control::pair().unwrap();
         drop(closed);
 
+        let refused =
+            |error: rustix::io::Errno| format!("the control socket: {}", io::Error::from(error));
+        let on_the_port =
+            |other: u16| format!("the inherited socket is on the port {other}, not {port}");
+        let not_the_sockets = "the first message of the supervisor is not the sockets of the cell";
         let pod = Pod::new(DEV);
-        for (what, stdin) in [
-            ("no socket", std::process::Stdio::null()),
+        for (what, stdin, reason) in [
+            (
+                "no socket",
+                std::process::Stdio::null(),
+                refused(rustix::io::Errno::NOTSOCK),
+            ),
             (
                 "a file",
                 std::process::Stdio::from(tempfile::tempfile().unwrap()),
+                refused(rustix::io::Errno::NOTSOCK),
             ),
             (
                 "the listener itself",
                 std::process::Stdio::from(clone(&listener)),
+                refused(rustix::io::Errno::NOTCONN),
             ),
-            ("a listener on another port", on_another_port),
-            ("the listeners swapped", swapped),
-            ("the socket of the guard first", of_the_guard),
-            ("no message", std::process::Stdio::from(silent)),
+            (
+                "a listener on another port",
+                on_another_port,
+                on_the_port(other_port),
+            ),
+            ("the listeners swapped", swapped, on_the_port(probe_port)),
+            (
+                "the socket of the guard first",
+                of_the_guard,
+                not_the_sockets.to_owned(),
+            ),
+            (
+                "no message",
+                std::process::Stdio::from(silent),
+                not_the_sockets.to_owned(),
+            ),
         ] {
             let mut serve = std::process::Command::new(env!("CARGO_BIN_EXE_aura-cell"))
                 .arg("serve")
@@ -3180,7 +3234,7 @@ mod supervised {
                 .env("AURA_CELL_PROBE_PORT", probe_port.to_string())
                 .stdin(stdin)
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
             // `serve`, które przyjęło złe gniazdo, nie kończy się samo: po 5 s to porażka.
@@ -3194,12 +3248,14 @@ mod supervised {
             }
             if status.is_none() {
                 serve.kill().unwrap();
-                serve.wait().unwrap();
             }
+            let output = serve.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
                 status.is_some_and(|status| !status.success()),
-                "{what}: serve started"
+                "{what}: serve started\n{stderr}"
             );
+            assert!(stderr.contains(&reason), "{what}: not {reason:?}\n{stderr}");
         }
     }
 
