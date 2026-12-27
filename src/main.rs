@@ -328,7 +328,7 @@ mod cell {
         let path = config::socket(variable);
         let control = control_socket()?;
 
-        runtime()?.block_on(async move {
+        aura_guard::life::runtime()?.block_on(async move {
             let (deliver, deliveries) = mpsc::channel(1);
             let Started {
                 guard,

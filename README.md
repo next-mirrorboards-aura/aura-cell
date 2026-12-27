@@ -397,4 +397,5 @@ i atrapie klucza oferty, droga klucza stanu przez prawdziwy pakiet, `serve` i st
 wektorów znanych FW-279 z SDK aury. `tests/recipe.rs` sprawdza skrypty przepisu bez
 Dockera na prawdziwych repozytoriach git (klon w commicie z `image/sources`, odmowa innego
 i niepełnego commitu, `check.sh` na checkoutach i migawce, drzewo budowy z samych źródeł i jego
-odmowy, a na Linuksie wpisy warstwy złożonej przez zwykłego użytkownika). Obie budowy obrazu przepisem sprawdza krok `e2e-cell-image` heavy.
+odmowy, a na Linuksie wpisy warstwy złożonej przez zwykłego użytkownika). `tests/program.rs` pilnuje,
+że `guard serve` biegnie na runtime z `aura_guard::life`. Obie budowy obrazu przepisem sprawdza krok `e2e-cell-image` heavy.
