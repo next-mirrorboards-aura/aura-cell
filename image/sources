@@ -5,5 +5,5 @@ cell core/aura/aura-chain/aura-cell
 source core-libraries/korea/korea https://github.com/next-mirrorboards-korea/korea.git 1625dc6a5bc96f43f69a733a23bc7cf31611743b
 source core/aura/aura-chain/aura-chain-sdk https://github.com/next-mirrorboards-aura/aura-chain-sdk.git d00219bfdeb622632e25b0453f6ce149e471db62
 source core/aura/aura-chain/aura-connector https://github.com/next-mirrorboards-aura/aura-connector.git 2801c26f7a8e3b13f8858104d0d014d781e52648
-source core/aura/aura-chain/aura-guard https://github.com/next-mirrorboards-aura/aura-guard.git acb33c89502243eb18d77bf5d9e593ab1657bb16
+source core/aura/aura-chain/aura-guard https://github.com/next-mirrorboards-aura/aura-guard.git 6d8e3c46dbd0b19b3af1947450e20d4b6967c36b
 source core/mirrorboards/mirrorboards-chain/mirrorboards-chain-sdk https://github.com/next-mirrorboards-mirrorboards/mirrorboards-chain-sdk.git aa231a56caf95166abfc2864857c314a688efa2a
